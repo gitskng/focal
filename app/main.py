@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, markdown_sop, sync
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -531,6 +531,31 @@ async def api_update_project(slug: str, request: Request):
         raise _handle_err(exc)
 
 
+ALLOWED_REPORT_EXTS = {
+    ".html", ".htm", ".pdf", ".md", ".txt",
+    ".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif", ".css",
+}
+
+
+@app.get("/api/projects/{slug}/files/{rel_path:path}")
+def api_serve_project_report_file(slug: str, rel_path: str):
+    proj = db.get_project(slug)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        target = sync.resolve_project_report_file(proj["folder_path"], rel_path)
+    except Exception as exc:
+        raise _handle_err(exc)
+    if target.suffix.lower() not in ALLOWED_REPORT_EXTS:
+        raise HTTPException(status_code=403, detail="File type is not a viewable report asset")
+    if target.suffix.lower() == ".md":
+        return PlainTextResponse(
+            content=target.read_text(encoding="utf-8", errors="replace"),
+            media_type="text/plain; charset=utf-8",
+        )
+    return FileResponse(target)
+
+
 # --- LCM Tracker ---
 
 
@@ -825,6 +850,18 @@ def api_get_protocol(slug: str):
     if not p:
         raise HTTPException(status_code=404, detail=f"Protocol '{slug}' not found")
     return p
+
+
+@app.get("/api/protocols/{slug}/raw")
+def api_get_protocol_raw(slug: str):
+    try:
+        fpath = markdown_sop.get_protocol_file_path(slug)
+    except Exception as exc:
+        raise _handle_err(exc)
+    if not fpath:
+        raise HTTPException(status_code=404, detail=f"Protocol '{slug}' not found")
+    media = "text/html; charset=utf-8" if fpath.suffix.lower() == ".html" else "text/plain; charset=utf-8"
+    return PlainTextResponse(content=fpath.read_text(encoding="utf-8", errors="replace"), media_type=media)
 
 
 @app.post("/api/protocols")

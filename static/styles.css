@@ -979,6 +979,175 @@ code {
   margin-right: 4px;
 }
 
+.container.wide {
+  max-width: 1280px;
+}
+
+/* Monthly Calendar Grid (Today view) */
+.cal-card {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--paper);
+}
+
+.cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--line);
+}
+
+.cal-weekdays div {
+  padding: 8px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mute);
+  text-align: left;
+}
+
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+
+.cal-cell {
+  min-height: 88px;
+  padding: 7px 8px;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+  transition: background-color 0.12s;
+  min-width: 0;
+}
+
+.cal-cell:nth-child(7n) {
+  border-right: 0;
+}
+
+.cal-cell:hover {
+  background: var(--field);
+}
+
+.cal-cell.outside {
+  opacity: 0.42;
+}
+
+.cal-day-num {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text);
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.cal-cell.is-today .cal-day-num {
+  background: var(--primary);
+  color: #ffffff;
+  font-weight: 650;
+}
+
+.cal-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--tint);
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.cal-pill.done {
+  background: var(--field);
+  color: var(--mute);
+  text-decoration: line-through;
+}
+
+.cal-more {
+  font-size: 10.5px;
+  color: var(--mute);
+  padding-left: 4px;
+}
+
+/* Project Sub-Tabs & Embedded Report Viewer */
+.subtabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0;
+  overflow-x: auto;
+}
+
+.subtab {
+  padding: 9px 14px;
+  border-radius: 8px 8px 0 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--mute);
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+}
+
+.subtab:hover {
+  color: var(--fg);
+  background: var(--field);
+}
+
+.subtab.active {
+  color: var(--fg);
+  font-weight: 600;
+  border-bottom-color: var(--primary);
+}
+
+.report-frame {
+  width: 100%;
+  height: max(620px, calc(100vh - 250px));
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: #ffffff;
+}
+
+.md-doc {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text);
+}
+
+.md-doc pre {
+  margin: 4px 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--sidebar);
+  border: 1px solid var(--line);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.input-card {
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  padding: 15px 16px;
+  background: var(--paper);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
 /* Empty State (Peek style) */
 .empty {
   padding: clamp(32px, 7vh, 72px) 16px;

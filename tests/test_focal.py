@@ -29,6 +29,20 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "# Changelog\n\n## 2026-12-11 - Slide inventory updated\n\n- Re-ran 120 scans (< 5% missing).\n",
         encoding="utf-8",
     )
+    rep_dir = cohort / "2_bioinformatics" / "report"
+    rep_dir.mkdir(parents=True)
+    (rep_dir / "cohort_analysis.html").write_text(
+        "<html><head><title>Cohort Alpha Analysis</title></head><body><h1>Main Results</h1></body></html>",
+        encoding="utf-8",
+    )
+    inp_dir = cohort / "2_bioinformatics" / "input"
+    inp_dir.mkdir(parents=True)
+    (inp_dir / "sample_meta.csv").write_text(
+        "library_id,patient_id,block_id,group\n"
+        "L1,PT01,SP99-12345,Case\n"
+        "L2,PT02,SP99-67890,Control\n",
+        encoding="utf-8",
+    )
     restricted = cohort / "restricted"
     restricted.mkdir()
     (restricted / "Master.xlsx").write_text("DO_NOT_READ", encoding="utf-8")
@@ -84,9 +98,23 @@ def test_zero_leak_before_login_and_registration_lock(isolated_env):
     )
     assert r_bob.status_code == 200
 
-    # Alice sees Cohort_Alpha and creates a task
+    # Alice sees Cohort_Alpha, its discovered HTML report, last_updated, and redacted input summary
     alice_projs = client.get("/api/projects").json()
     assert [p["slug"] for p in alice_projs] == ["Cohort_Alpha"]
+    p0 = alice_projs[0]
+    assert p0["last_updated"] >= "2026-12-11"
+    assert len(p0["reports"]) == 1
+    assert p0["reports"][0]["title"] == "Cohort Alpha Analysis"
+    rep_html = client.get("/api/projects/Cohort_Alpha/files/2_bioinformatics/report/cohort_analysis.html")
+    assert rep_html.status_code == 200
+    assert "Main Results" in rep_html.text
+    # Restricted file access via report route is blocked
+    assert client.get("/api/projects/Cohort_Alpha/files/restricted/Master.xlsx").status_code == 403
+    # Surgical pathology block column (e.g. SP99-*) is stripped from input table column summary
+    tbl = p0["inputs"]["tables"][0]
+    assert tbl["rows"] == 2
+    assert tbl["unique_cases"] == 2
+    assert "block_id" not in tbl["columns"]
     client.post("/api/tasks", json={"title": "Alice private bench step"})
 
     # Sign out Alice -> log in as Bob -> Bob sees zero of Alice's projects or tasks
@@ -203,6 +231,23 @@ def test_experiments_rollover_and_private_ics_token(isolated_env):
 def test_protocol_parser_bench_run_and_update_status(isolated_env):
     client, _, _ = isolated_env
     _setup_admin(client)
+    # Verify PCR cycle calculator block & HTML SOP with spaces in filename
+    pdir = db.get_paths()["protocols_dir"] / "users" / "alice"
+    (pdir / "Smart Protocol Abridged.html").write_text(
+        "<title>Smart Protocol</title><strong>Smart Protocol (abridged)</strong><form><input type='checkbox'></form>",
+        encoding="utf-8",
+    )
+    client.post(
+        "/api/protocols",
+        json={"slug": "pcr_sop", "content": "# PCR SOP\n\n<!-- calculator: pcr_cycles -->\n\n- [ ] Run PCR (6 min).\n"},
+    )
+    all_sops = client.get("/api/protocols").json()
+    html_sop = next(x for x in all_sops if x["format"] == "html")
+    assert html_sop["title"] == "Smart Protocol (abridged)"
+    assert "Smart Protocol" in client.get(f"/api/protocols/{html_sop['slug']}/raw").text
+    pcr_parsed = client.get("/api/protocols/pcr_sop").json()
+    assert any(b["type"] == "pcr_calculator" for b in pcr_parsed["blocks"])
+
     sop = client.get("/api/protocols/_example_sop").json()
     assert sop["step_count"] >= 10
     assert sop["calculator_count"] == 1

@@ -126,7 +126,11 @@ CREATE TABLE IF NOT EXISTS projects (
     next_action TEXT NOT NULL DEFAULT '',
     funnel_overrides_json TEXT NOT NULL DEFAULT '{}',
     readme_summary TEXT NOT NULL DEFAULT '',
+    readme_full TEXT NOT NULL DEFAULT '',
+    last_updated TEXT NOT NULL DEFAULT '',
     changelog_json TEXT NOT NULL DEFAULT '[]',
+    reports_json TEXT NOT NULL DEFAULT '[]',
+    inputs_json TEXT NOT NULL DEFAULT '{}',
     synced_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
 );
@@ -255,6 +259,16 @@ DEFAULT_TEMPLATES = [
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA_SQL)
+        existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
+        for col_name, col_def in (
+            ("readme_full", "TEXT NOT NULL DEFAULT ''"),
+            ("last_updated", "TEXT NOT NULL DEFAULT ''"),
+            ("reports_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("inputs_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE projects ADD COLUMN {col_name} {col_def}")
+
         count = conn.execute("SELECT COUNT(*) FROM experiment_templates").fetchone()[0]
         if count == 0:
             ts = now_iso()
@@ -271,6 +285,8 @@ def _row_to_project(row: sqlite3.Row, funnel_live: dict[str, int] | None = None)
     d["compartments"] = json.loads(d.pop("compartments_json") or "[]")
     overrides = json.loads(d.pop("funnel_overrides_json") or "{}")
     d["changelog"] = json.loads(d.pop("changelog_json") or "[]")
+    d["reports"] = json.loads(d.pop("reports_json", "[]") or "[]")
+    d["inputs"] = json.loads(d.pop("inputs_json", "{}") or "{}")
     live = funnel_live or {"blocks": 0, "dissected": 0, "qc_passed": 0, "sequenced": 0, "need_targets": 0, "queued_targets": 0}
     d["funnel_overrides"] = overrides
     d["funnel_live"] = live

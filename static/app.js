@@ -13,12 +13,19 @@
   };
   const QUICK_CYCLE = ["need", "queued", "dissected", "qc_passed", "sequenced"];
 
+  const nowDate = new Date();
   const state = {
     view: "today",          // today | experiments | projects | lcm | protocols
     subProject: null,       // slug when drilled into a project
+    projectTab: "overview", // overview | inputs | reports | lcm | changelog
+    selectedReportIdx: 0,
+    projectLcmFilter: "",
+    projectLcm: { compartments: [], blocks: [], summary: {} },
     subProtocol: null,      // protocol object when drilled into a protocol
     query: "",
     taskScope: "today",     // today | week | all
+    calYear: nowDate.getFullYear(),
+    calMonth: nowDate.getMonth(), // 0-11
     showArchived: false,
     lcmProject: "",
     lcmFilter: "",          // "" | action_needed | queue_only | have | hold
@@ -28,11 +35,13 @@
     templates: [],
     experiments: [],
     tasks: [],
+    allTasks: [],
     lcm: { compartments: [], blocks: [], summary: {} },
     protocols: [],
     protocolRuns: [],
     currentRun: null,
     previewCalc: { samples: 8, overage: 10 },
+    pcrNg: 1.0,
     previewSteps: new Set(),
     timers: [],
     user: null,
@@ -273,12 +282,13 @@
   }
 
   async function loadAll() {
-    const [briefing, projects, templates, experiments, tasks, protocols] = await Promise.all([
+    const [briefing, projects, templates, experiments, tasks, allTasks, protocols] = await Promise.all([
       api("/api/briefing"),
       api(`/api/projects?include_archived=${state.showArchived}`),
       api("/api/templates"),
       api("/api/experiments"),
       api(`/api/tasks?scope=${state.taskScope}`),
+      api("/api/tasks?scope=all"),
       api("/api/protocols"),
     ]);
     state.briefing = briefing;
@@ -286,14 +296,25 @@
     state.templates = templates;
     state.experiments = experiments;
     state.tasks = tasks;
+    state.allTasks = allTasks;
     state.protocols = protocols;
 
     await loadLcm();
+    if (state.subProject) {
+      await loadProjectLcm(state.subProject);
+    }
     if (state.subProtocol) {
       await loadProtocolDetail(state.subProtocol.slug, false);
     }
     renderChrome();
     renderCanvas();
+  }
+
+  async function loadProjectLcm(slug) {
+    const qs = new URLSearchParams({ project_slug: slug });
+    if (state.projectLcmFilter) qs.set("status_filter", state.projectLcmFilter);
+    if (state.view === "projects" && state.projectTab === "lcm" && state.query) qs.set("search", state.query);
+    state.projectLcm = await api(`/api/lcm?${qs.toString()}`);
   }
 
   async function loadLcm() {
@@ -328,15 +349,25 @@
 
   /* --- Navigation & Chrome --- */
   function navigate(view, opts = {}) {
+    const prevProj = state.subProject;
     state.view = view;
     state.subProject = opts.subProject || null;
+    if (state.subProject && state.subProject !== prevProj) {
+      state.projectTab = opts.projectTab || "overview";
+      state.selectedReportIdx = 0;
+      state.projectLcmFilter = "";
+    } else if (opts.projectTab) {
+      state.projectTab = opts.projectTab;
+    }
     if (view !== "protocols" || !opts.keepProtocol) {
       state.subProtocol = opts.subProtocol || null;
     }
     if (opts.lcmProject !== undefined) state.lcmProject = opts.lcmProject;
     if (opts.lcmFilter !== undefined) state.lcmFilter = opts.lcmFilter;
     $("#shell").classList.remove("drawer-open");
-    loadLcm().then(() => {
+    const jobs = [loadLcm()];
+    if (state.subProject) jobs.push(loadProjectLcm(state.subProject));
+    Promise.all(jobs).then(() => {
       renderChrome();
       renderCanvas();
       $("#body-scroll").scrollTop = 0;
@@ -405,9 +436,11 @@
     } else if (state.view === "protocols") {
       if (state.subProtocol) {
         crumb.innerHTML = `<button class="crumb-back" id="btn-back-sops"><svg class="icon"><use href="#i-back" /></svg><span>Protocols</span></button><strong>${esc(state.subProtocol.title)}</strong>`;
-        pBtn.innerHTML = state.currentRun
-          ? `<span>Complete Run</span>`
-          : `<span>Start Bench Run</span>`;
+        if (state.subProtocol.format === "html") {
+          pBtn.innerHTML = `<span>Open Full Tab ↗</span>`;
+        } else {
+          pBtn.innerHTML = state.currentRun ? `<span>Complete Run</span>` : `<span>Start Bench Run</span>`;
+        }
       } else {
         crumb.innerHTML = `<strong>Protocols</strong>`;
         pBtn.innerHTML = `<svg class="icon"><use href="#i-plus" /></svg><span>New Protocol</span>`;
@@ -426,6 +459,11 @@
   function renderCanvas() {
     const canvas = $("#canvas");
     if (!state.briefing) return;
+    const isWide =
+      (state.view === "projects" && state.subProject && (state.projectTab === "reports" || state.projectTab === "lcm")) ||
+      (state.view === "protocols" && state.subProtocol?.format === "html");
+    canvas.classList.toggle("wide", Boolean(isWide));
+
     if (state.view === "today") renderToday(canvas);
     else if (state.view === "experiments") renderExperiments(canvas);
     else if (state.view === "projects") {
@@ -539,7 +577,7 @@
 
       <div>
         <div class="section-hdr">
-          <h2>Schedule</h2>
+          <h2>Tasks</h2>
           <span class="section-cnt">${filteredTasks.length}</span>
           <div class="spacer"></div>
           <div class="seg-group">
@@ -558,8 +596,8 @@
 
         ${
           !filteredTasks.length
-            ? `<div class="empty">
-                <strong>Clear bench schedule</strong>
+            ? `<div class="empty" style="padding:26px 16px">
+                <strong>No tasks in this view</strong>
                 Add a task or schedule a multi-day experiment when you are ready.
               </div>`
             : `<div class="list-rows" style="margin-top:6px">
@@ -567,6 +605,8 @@
               </div>`
         }
       </div>
+
+      ${renderMonthlyCalendarHtml(b.date)}
     `;
 
     canvas.querySelector("#card-add-task").addEventListener("click", () => openTaskSheet());
@@ -591,6 +631,150 @@
     );
 
     bindTaskRows(canvas);
+    bindMonthlyCalendar(canvas);
+  }
+
+  function renderMonthlyCalendarHtml(todayDate) {
+    const y = state.calYear;
+    const m = state.calMonth;
+    const monthTitle = new Date(y, m, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+
+    // Monday-first grid (0 = Mon .. 6 = Sun)
+    const firstDow = (new Date(y, m, 1).getDay() + 6) % 7;
+    const daysInMonth = new Date(y, m + 1, 0).getDate();
+    const totalCells = Math.ceil((firstDow + daysInMonth) / 7) * 7;
+
+    const byDate = new Map();
+    for (const t of state.allTasks) {
+      if (t.status === "skipped") continue;
+      const d = t.scheduled_date;
+      if (!byDate.has(d)) byDate.set(d, []);
+      byDate.get(d).push(t);
+    }
+
+    let cellsHtml = "";
+    for (let i = 0; i < totalCells; i++) {
+      const cellDate = new Date(y, m, 1 - firstDow + i);
+      const iso = `${cellDate.getFullYear()}-${String(cellDate.getMonth() + 1).padStart(2, "0")}-${String(cellDate.getDate()).padStart(2, "0")}`;
+      const outside = cellDate.getMonth() !== m;
+      const isToday = iso === todayDate;
+      const dayTasks = byDate.get(iso) || [];
+      const shown = dayTasks.slice(0, 3);
+      const extra = dayTasks.length - shown.length;
+
+      cellsHtml += `
+        <div class="cal-cell ${outside ? "outside" : ""} ${isToday ? "is-today" : ""}" data-cal-date="${iso}">
+          <span class="cal-day-num">${cellDate.getDate()}</span>
+          ${shown
+            .map(
+              (t) =>
+                `<div class="cal-pill ${t.status === "done" ? "done" : ""}" title="${esc(t.title)}">${t.start_time ? `${esc(t.start_time)} ` : ""}${esc(t.title)}</div>`
+            )
+            .join("")}
+          ${extra > 0 ? `<div class="cal-more">+${extra} more</div>` : ""}
+        </div>`;
+    }
+
+    return `
+      <div>
+        <div class="section-hdr">
+          <h2>Calendar</h2>
+          <span class="section-cnt">${esc(monthTitle)}</span>
+          <div class="spacer"></div>
+          <div style="display:flex;gap:4px">
+            <button type="button" class="ghost-btn" data-cal-nav="prev" style="padding:4px 10px;min-height:28px">&lsaquo;</button>
+            <button type="button" class="ghost-btn" data-cal-nav="today" style="padding:4px 10px;min-height:28px">Today</button>
+            <button type="button" class="ghost-btn" data-cal-nav="next" style="padding:4px 10px;min-height:28px">&rsaquo;</button>
+          </div>
+        </div>
+        <div class="cal-card" style="margin-top:10px">
+          <div class="cal-weekdays">
+            <div>Mon</div><div>Tue</div><div>Wed</div><div>Thu</div><div>Fri</div><div>Sat</div><div>Sun</div>
+          </div>
+          <div class="cal-grid">${cellsHtml}</div>
+        </div>
+      </div>`;
+  }
+
+  function bindMonthlyCalendar(canvas) {
+    canvas.querySelectorAll("[data-cal-nav]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const act = btn.dataset.calNav;
+        if (act === "prev") {
+          state.calMonth -= 1;
+          if (state.calMonth < 0) {
+            state.calMonth = 11;
+            state.calYear -= 1;
+          }
+        } else if (act === "next") {
+          state.calMonth += 1;
+          if (state.calMonth > 11) {
+            state.calMonth = 0;
+            state.calYear += 1;
+          }
+        } else {
+          const d = new Date();
+          state.calYear = d.getFullYear();
+          state.calMonth = d.getMonth();
+        }
+        renderCanvas();
+      })
+    );
+
+    canvas.querySelectorAll("[data-cal-date]").forEach((cell) =>
+      cell.addEventListener("click", () => {
+        const iso = cell.dataset.calDate;
+        const dayTasks = state.allTasks.filter((t) => t.scheduled_date === iso);
+        openSheet(
+          niceDate(iso),
+          `${
+            !dayTasks.length
+              ? `<p>No tasks scheduled on ${esc(iso)}.</p>`
+              : `<div class="list-rows">
+                  ${dayTasks
+                    .map(
+                      (t) => `
+                    <div class="list-row ${t.status === "done" ? "done" : ""}">
+                      <input type="checkbox" class="row-check" data-day-chk="${t.id}" ${t.status === "done" ? "checked" : ""} />
+                      <div class="row-main">
+                        <div class="row-title">${esc(t.title)}</div>
+                        <div class="row-sub">${t.start_time ? `${esc(t.start_time)} · ` : ""}${t.duration_min}m${t.project_slug ? ` · ${esc(t.project_slug.replace(/_/g, " "))}` : ""}</div>
+                      </div>
+                    </div>`
+                    )
+                    .join("")}
+                </div>`
+          }
+          <div class="modal-btns">
+            <button type="button" class="primary-btn" id="cal-add-here">+ New Task on ${esc(iso)}</button>
+          </div>`,
+          (root) => {
+            root.querySelectorAll("[data-day-chk]").forEach((chk) =>
+              chk.addEventListener("change", async () => {
+                await api(`/api/tasks/${chk.dataset.dayChk}`, {
+                  method: "PATCH",
+                  body: { status: chk.checked ? "done" : "planned" },
+                });
+                closeSheet();
+                await loadAll();
+              })
+            );
+            root.querySelector("#cal-add-here").addEventListener("click", () => {
+              closeSheet();
+              openTaskSheet({
+                title: "",
+                scheduled_date: iso,
+                start_time: "",
+                duration_min: 60,
+                project_slug: "",
+                protocol_slug: "",
+                notes: "",
+              }, true);
+            });
+          }
+        );
+      })
+    );
   }
 
   function renderTaskRow(t, todayDate) {
@@ -760,18 +944,79 @@
     });
   }
 
-  /* --- 3. PROJECTS OVERVIEW & DRILL-DOWN DETAIL --- */
+  /* --- 3. PROJECTS OVERVIEW (Name + Last Updated Only) & 5-TAB WORKSPACE --- */
+  function renderMarkdownLite(mdText) {
+    if (!mdText) return `<p class="muted">No content available.</p>`;
+    const lines = mdText.split(/\r?\n/);
+    let html = `<div class="md-doc">`;
+    let i = 0;
+    while (i < lines.length) {
+      const raw = lines[i];
+      const s = raw.trim();
+      if (!s) {
+        i++;
+        continue;
+      }
+      if (s.startsWith("```")) {
+        i++;
+        const codeLines = [];
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        i++;
+        html += `<pre>${esc(codeLines.join("\n"))}</pre>`;
+        continue;
+      }
+      if (s.startsWith("#")) {
+        const lvl = Math.min(4, s.length - s.replace(/^#+/, "").length);
+        const txt = s.replace(/^#+\s*/, "");
+        html += `<h${Math.max(2, lvl)} style="margin-top:8px">${esc(txt)}</h${Math.max(2, lvl)}>`;
+        i++;
+        continue;
+      }
+      if (s.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:\-]+\|[\s:\-|]+$/.test(lines[i + 1])) {
+        const parseRow = (ln) => ln.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+        const hdrs = parseRow(s);
+        i += 2;
+        const trows = [];
+        while (i < lines.length && lines[i].trim().includes("|")) {
+          trows.push(parseRow(lines[i]));
+          i++;
+        }
+        html += `<div class="sop-calc-card"><table class="clean-table">
+          <thead><tr>${hdrs.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead>
+          <tbody>${trows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody>
+        </table></div>`;
+        continue;
+      }
+      if (/^[-*+]\s+/.test(s)) {
+        const items = [];
+        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+          items.push(lines[i].trim().replace(/^[-*+]\s+/, ""));
+          i++;
+        }
+        html += `<ul style="margin:2px 0 2px 18px;padding:0">${items.map((it) => `<li>${esc(it)}</li>`).join("")}</ul>`;
+        continue;
+      }
+      html += `<p style="color:var(--text);font-size:13.5px">${esc(s)}</p>`;
+      i++;
+    }
+    html += `</div>`;
+    return html;
+  }
+
   function renderProjectsOverview(canvas) {
     const q = state.query.toLowerCase();
     const list = state.projects.filter(
-      (p) => !q || `${p.name} ${p.slug} ${p.milestone} ${p.readme_summary}`.toLowerCase().includes(q)
+      (p) => !q || `${p.name} ${p.slug}`.toLowerCase().includes(q)
     );
 
     canvas.innerHTML = `
       <div class="page-hdr">
         <div>
           <h1>Projects</h1>
-          <p>${activeProjects().length} active workspaces${state.user?.projects_dir ? ` in <code>${esc(state.user.projects_dir)}</code>` : ""}</p>
+          <p>${activeProjects().length} workspaces</p>
         </div>
         <div style="display:flex;gap:8px;align-items:center">
           <button type="button" class="ghost-btn" id="btn-toggle-arch">${state.showArchived ? "Hide archived" : "Show archived"}</button>
@@ -779,36 +1024,27 @@
         </div>
       </div>
 
-      <div class="proj-grid">
-        ${list
-          .map((p) => {
-            const f = p.funnel;
-            const latest = p.changelog?.[0];
-            const subtitle =
-              p.milestone ||
-              p.next_action ||
-              (latest ? `${latest.date ? `${latest.date} · ` : ""}${latest.title}` : p.readme_summary || "Click to view details");
-            return `
-            <article class="proj-card" data-pcard="${esc(p.slug)}">
-              <div class="proj-card-top">
-                <svg class="art"><use href="#art-folder" /></svg>
-                <div style="min-width:0;flex:1">
-                  <strong style="font-size:15.5px;display:block" class="truncate">${esc(p.name)}</strong>
-                  <div class="row-sub">${esc(subtitle)}</div>
-                </div>
-                ${p.blocker ? `<span class="chip rose">Blocked</span>` : p.archived ? `<span class="chip">Archived</span>` : ""}
-              </div>
-              <div class="proj-metrics">
-                <span><strong>${f.cases}</strong> cases</span>
-                <span><strong>${f.dissected}</strong> dissected</span>
-                <span><strong>${f.sequenced}</strong> seq</span>
-                ${f.analyzed ? `<span><strong>${f.analyzed}</strong> analyzed</span>` : ""}
-                ${f.need_targets ? `<span class="chip amber" style="margin-left:auto">${f.need_targets} LCM todo</span>` : ""}
-              </div>
-            </article>`;
-          })
-          .join("")}
-      </div>
+      ${
+        !list.length
+          ? `<div class="empty"><strong>No projects found</strong>Click "Sync Workspace" in the top bar.</div>`
+          : `<div class="list-rows">
+              ${list
+                .map((p) => {
+                  const ts = p.last_updated || (p.synced_at ? p.synced_at.slice(0, 10) : "—");
+                  return `
+                  <div class="list-row" style="cursor:pointer;padding:13px 12px" data-pcard="${esc(p.slug)}">
+                    <svg class="art" style="width:32px;height:32px"><use href="#art-folder" /></svg>
+                    <div class="row-main">
+                      <div class="row-title" style="font-size:15px">${esc(p.name)}</div>
+                    </div>
+                    ${p.archived ? `<span class="chip">Archived</span>` : ""}
+                    <span class="muted" style="font-variant-numeric:tabular-nums">Last updated ${esc(ts)}</span>
+                    <svg class="icon" style="color:var(--mute)"><use href="#i-chevron" /></svg>
+                  </div>`;
+                })
+                .join("")}
+            </div>`
+      }
     `;
 
     canvas.querySelector("#btn-toggle-arch").addEventListener("click", async () => {
@@ -828,82 +1064,225 @@
       return;
     }
     const f = p.funnel;
+    const reports = p.reports || [];
+    const inputs = p.inputs || { tables: [], docs: [], external_cohorts: [] };
+    const cl = p.changelog || [];
+    const tab = state.projectTab || "overview";
+    const ts = p.last_updated || (p.synced_at ? p.synced_at.slice(0, 10) : "");
+
+    const tabs = [
+      ["overview", "Overview", ""],
+      ["inputs", "Cohort & Inputs", inputs.tables?.length || inputs.external_cohorts?.length ? `${(inputs.tables || []).length}` : ""],
+      ["reports", "Reports", reports.length ? `${reports.length}` : ""],
+      ["lcm", "LCM", f.need_targets ? `${f.need_targets}` : ""],
+      ["changelog", "Changelog", cl.length ? `${cl.length}` : ""],
+    ];
+
+    let tabBody = "";
+
+    if (tab === "overview") {
+      const projTasks = state.allTasks.filter((t) => t.project_slug === p.slug && t.status !== "skipped");
+      tabBody = `
+        ${p.blocker ? `<div class="list-row" style="background:var(--error-tint);margin:0"><span class="chip rose">Blocker</span><div class="row-main"><div class="row-title">${esc(p.blocker)}</div></div></div>` : ""}
+
+        <div class="funnel-boxes">
+          <div class="funnel-box"><strong>${f.cases}</strong><span>Cases / Blocks</span></div>
+          <div class="funnel-box"><strong>${f.dissected}</strong><span>Dissected</span></div>
+          <div class="funnel-box"><strong>${f.qc_passed}</strong><span>Extracted / QC</span></div>
+          <div class="funnel-box"><strong>${f.sequenced}</strong><span>Sequenced</span></div>
+          <div class="funnel-box"><strong>${f.analyzed}</strong><span>Analyzed</span></div>
+        </div>
+
+        <div class="list-rows">
+          <div class="list-row">
+            <div class="row-main">
+              <div class="row-sub">Current milestone</div>
+              <div class="row-title">${p.milestone ? esc(p.milestone) : "Not set — click Edit Progress in the top right"}</div>
+            </div>
+          </div>
+          <div class="list-row">
+            <div class="row-main">
+              <div class="row-sub">Next action</div>
+              <div class="row-title">${p.next_action ? esc(p.next_action) : "Not set"}</div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="section-hdr">
+            <h2>Project tasks</h2>
+            <span class="section-cnt">${projTasks.length}</span>
+            <div class="spacer"></div>
+            <button type="button" class="ghost-btn" id="pd-new-task">+ Task</button>
+          </div>
+          ${
+            !projTasks.length
+              ? `<p style="margin-top:8px">No bench tasks linked to ${esc(p.name)} yet.</p>`
+              : `<div class="list-rows" style="margin-top:6px">${projTasks.map((t) => renderTaskRow(t, state.briefing.date)).join("")}</div>`
+          }
+        </div>
+
+        <div>
+          <div class="section-hdr"><h2>README</h2></div>
+          <div style="margin-top:12px">${renderMarkdownLite(p.readme_full || p.readme_summary)}</div>
+        </div>
+      `;
+    } else if (tab === "inputs") {
+      const tbls = inputs.tables || [];
+      const ext = inputs.external_cohorts || [];
+      const docs = inputs.docs || [];
+      tabBody = `
+        <div>
+          <div class="section-hdr">
+            <h2>Primary &amp; In-House Metadata Tables</h2>
+            <span class="section-cnt">${tbls.length}</span>
+          </div>
+          ${
+            !tbls.length
+              ? `<p style="margin-top:10px">No primary metadata CSV/TSV tables found outside public/results directories.</p>`
+              : `<div style="display:flex;flex-direction:column;gap:12px;margin-top:12px">
+                  ${tbls
+                    .map(
+                      (tb) => `
+                    <div class="input-card">
+                      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                        <div>
+                          <strong style="font-size:14.5px">${esc(tb.name)}</strong>
+                          <span class="muted" style="margin-left:8px"><code>${esc(tb.rel_path)}</code></span>
+                        </div>
+                        <span class="muted">${tb.rows} rows${tb.unique_cases ? ` · <strong>${tb.unique_cases}</strong> unique ${esc(tb.case_unit || "cases")}` : ""}${tb.updated_at ? ` · ${esc(tb.updated_at)}` : ""}</span>
+                      </div>
+                      ${
+                        tb.breakdowns?.length
+                          ? `<div style="display:flex;flex-direction:column;gap:6px">
+                              ${tb.breakdowns
+                                .map(
+                                  (bd) => `
+                                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12.5px">
+                                  <span class="muted" style="min-width:90px">${esc(bd.column)}:</span>
+                                  ${bd.counts.map((c) => `<span class="chip">${esc(c.label)}: <strong>${c.count}</strong></span>`).join("")}
+                                </div>`
+                                )
+                                .join("")}
+                            </div>`
+                          : `<div class="muted">Columns: ${(tb.columns || []).map((c) => `<code>${esc(c)}</code>`).join(" ")}</div>`
+                      }
+                    </div>`
+                    )
+                    .join("")}
+                </div>`
+          }
+        </div>
+
+        ${
+          ext.length
+            ? `<div>
+                <div class="section-hdr">
+                  <h2>External &amp; Public Reference Cohorts</h2>
+                  <span class="section-cnt">${ext.length}</span>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px">
+                  ${ext
+                    .map(
+                      (e) =>
+                        `<span class="chip blue" style="padding:5px 10px;font-size:12.5px">${esc(e.accession)}${e.samples ? ` · ${e.samples} samples` : ""}</span>`
+                    )
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
+
+        ${docs
+          .map(
+            (d) => `
+          <details style="border-top:1px solid var(--line);padding-top:10px">
+            <summary style="cursor:pointer;font-weight:550;font-size:13.5px">${esc(d.rel_path)}</summary>
+            <div style="margin-top:10px">${renderMarkdownLite(d.content)}</div>
+          </details>`
+          )
+          .join("")}
+      `;
+    } else if (tab === "reports") {
+      if (!reports.length) {
+        tabBody = `<div class="empty"><strong>No reports discovered</strong>Run "Sync Workspace" after generating HTML or PDF reports in this project.</div>`;
+      } else {
+        const idx = Math.min(state.selectedReportIdx, reports.length - 1);
+        const cur = reports[idx];
+        const encodedRel = cur.rel_path.split("/").map(encodeURIComponent).join("/");
+        const fileUrl = `/api/projects/${encodeURIComponent(p.slug)}/files/${encodedRel}`;
+        tabBody = `
+          <div class="toolbar-row">
+            <select class="text-in" id="pd-report-sel" style="flex:1;max-width:560px;font-weight:550">
+              ${reports
+                .map(
+                  (r, i) =>
+                    `<option value="${i}" ${i === idx ? "selected" : ""}>${r.featured ? "★ " : ""}${esc(r.title)} — ${esc(r.category)} (${r.size_kb} KB)</option>`
+                )
+                .join("")}
+            </select>
+            <span class="muted"><code>${esc(cur.rel_path)}</code>${cur.updated_at ? ` · ${esc(cur.updated_at)}` : ""}</span>
+            <div class="spacer"></div>
+            <a class="ghost-btn" href="${fileUrl}" target="_blank" rel="noopener" style="text-decoration:none">Open Full Tab ↗</a>
+          </div>
+          ${
+            cur.kind === "markdown"
+              ? `<div id="pd-md-report" class="input-card"><p class="muted">Loading report…</p></div>`
+              : `<iframe class="report-frame" src="${fileUrl}" title="${esc(cur.title)}"></iframe>`
+          }
+        `;
+      }
+    } else if (tab === "lcm") {
+      tabBody = buildLcmMatrixHtml(state.projectLcm, p.slug, state.projectLcmFilter, true);
+    } else if (tab === "changelog") {
+      tabBody = !cl.length
+        ? `<div class="empty"><strong>No CHANGELOG.md entries</strong>This project does not have dated <code>## YYYY-MM-DD</code> sections yet.</div>`
+        : `<div class="list-rows">
+            ${cl
+              .map(
+                (c) => `
+              <div class="list-row" style="align-items:flex-start;padding:13px 10px">
+                <div class="row-main">
+                  <div class="row-title">${c.date ? `${esc(c.date)} — ` : ""}${esc(c.title)}</div>
+                  ${(c.bullets || []).map((b) => `<div style="font-size:13px;color:var(--mute);margin-top:4px">• ${esc(b)}</div>`).join("")}
+                </div>
+              </div>`
+              )
+              .join("")}
+          </div>`;
+    }
 
     canvas.innerHTML = `
       <div class="page-hdr">
         <div>
           <h1>${esc(p.name)}</h1>
-          <p><code>${esc(p.slug)}</code> · Compartments: ${p.compartments.map((c) => `<code>${esc(c)}</code>`).join(" ")}</p>
+          <p>${ts ? `Last updated ${esc(ts)} · ` : ""}Compartments: ${p.compartments.map((c) => `<code>${esc(c)}</code>`).join(" ")}</p>
         </div>
         <div style="display:flex;gap:8px">
-          <button type="button" class="ghost-btn" id="pd-open-lcm">Open LCM Matrix (${f.need_targets} todo)</button>
           <button type="button" class="ghost-btn" id="pd-arch">${p.archived ? "Restore" : "Archive"}</button>
         </div>
       </div>
 
-      ${p.blocker ? `<div class="list-row" style="background:var(--error-tint);margin:0"><span class="chip rose">Blocker</span><div class="row-main"><div class="row-title">${esc(p.blocker)}</div></div></div>` : ""}
-
-      <div class="funnel-boxes">
-        <div class="funnel-box"><strong>${f.cases}</strong><span>Cases / Blocks</span></div>
-        <div class="funnel-box"><strong>${f.dissected}</strong><span>Dissected</span></div>
-        <div class="funnel-box"><strong>${f.qc_passed}</strong><span>Extracted / QC</span></div>
-        <div class="funnel-box"><strong>${f.sequenced}</strong><span>Sequenced</span></div>
-        <div class="funnel-box"><strong>${f.analyzed}</strong><span>Analyzed</span></div>
+      <div class="subtabs" role="tablist">
+        ${tabs
+          .map(
+            ([k, lbl, cnt]) =>
+              `<button type="button" class="subtab ${tab === k ? "active" : ""}" data-ptab="${k}">${esc(lbl)}${cnt ? ` <span class="muted">(${esc(cnt)})</span>` : ""}</button>`
+          )
+          .join("")}
       </div>
 
-      <div class="list-rows">
-        <div class="list-row">
-          <div class="row-main">
-            <div class="row-sub">Current milestone</div>
-            <div class="row-title">${p.milestone ? esc(p.milestone) : "Not set — click Edit Progress in the top right"}</div>
-          </div>
-        </div>
-        <div class="list-row">
-          <div class="row-main">
-            <div class="row-sub">Next action</div>
-            <div class="row-title">${p.next_action ? esc(p.next_action) : "Not set"}</div>
-          </div>
-        </div>
-        ${
-          p.readme_summary
-            ? `<div class="list-row">
-                <div class="row-main">
-                  <div class="row-sub">README overview</div>
-                  <div style="font-size:13.5px;color:var(--text);margin-top:2px">${esc(p.readme_summary)}</div>
-                </div>
-              </div>`
-            : ""
-        }
-      </div>
-
-      ${
-        p.changelog?.length
-          ? `<div>
-              <div class="section-hdr">
-                <h2>Recent CHANGELOG.md activity</h2>
-                <span class="section-cnt">${p.changelog.length}</span>
-              </div>
-              <div class="list-rows" style="margin-top:6px">
-                ${p.changelog
-                  .map(
-                    (c) => `
-                  <div class="list-row" style="align-items:flex-start">
-                    <div class="row-main">
-                      <div class="row-title">${c.date ? `${esc(c.date)} — ` : ""}${esc(c.title)}</div>
-                      ${(c.bullets || []).map((b) => `<div style="font-size:13px;color:var(--mute);margin-top:3px">• ${esc(b)}</div>`).join("")}
-                    </div>
-                  </div>`
-                  )
-                  .join("")}
-              </div>
-            </div>`
-          : ""
-      }
+      ${tabBody}
     `;
 
-    canvas.querySelector("#pd-open-lcm").addEventListener("click", () =>
-      navigate("lcm", { lcmProject: p.slug, lcmFilter: "" })
+    canvas.querySelectorAll("[data-ptab]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        state.projectTab = btn.dataset.ptab;
+        if (state.projectTab === "lcm") await loadProjectLcm(p.slug);
+        renderCanvas();
+      })
     );
+
     canvas.querySelector("#pd-arch").addEventListener("click", async () => {
       await api(`/api/projects/${encodeURIComponent(p.slug)}`, {
         method: "PATCH",
@@ -912,37 +1291,84 @@
       toast(p.archived ? "Project restored" : "Project archived");
       await loadAll();
     });
+
+    if (tab === "overview") {
+      bindTaskRows(canvas);
+      canvas.querySelector("#pd-new-task")?.addEventListener("click", () =>
+        openTaskSheet(
+          {
+            title: "",
+            scheduled_date: todayIso(),
+            start_time: "",
+            duration_min: 60,
+            project_slug: p.slug,
+            protocol_slug: "",
+            notes: "",
+          },
+          true
+        )
+      );
+    } else if (tab === "reports" && reports.length) {
+      const sel = canvas.querySelector("#pd-report-sel");
+      sel?.addEventListener("change", () => {
+        state.selectedReportIdx = Number(sel.value);
+        renderCanvas();
+      });
+      const cur = reports[Math.min(state.selectedReportIdx, reports.length - 1)];
+      if (cur.kind === "markdown") {
+        const encodedRel = cur.rel_path.split("/").map(encodeURIComponent).join("/");
+        api(`/api/projects/${encodeURIComponent(p.slug)}/files/${encodedRel}`).then((txt) => {
+          const box = canvas.querySelector("#pd-md-report");
+          if (box) box.innerHTML = renderMarkdownLite(txt);
+        });
+      }
+    } else if (tab === "lcm") {
+      bindLcmMatrixControls(canvas, state.projectLcm, p.slug, true);
+    }
   }
 
-  /* --- 4. LCM DISSECTION MATRIX --- */
-  function renderLcm(canvas) {
-    const { compartments, blocks, summary } = state.lcm;
+  /* --- 4. LCM DISSECTION MATRIX (Global & Project-Scoped) --- */
+  function buildLcmMatrixHtml(lcmData, projectSlug, activeFilter, embeddedInProject = false) {
+    const { compartments = [], blocks = [], summary = {} } = lcmData || {};
     const qs = new URLSearchParams();
-    if (state.lcmProject) qs.set("project_slug", state.lcmProject);
-    if (state.lcmFilter) qs.set("status_filter", state.lcmFilter);
+    if (projectSlug) qs.set("project_slug", projectSlug);
+    if (activeFilter) qs.set("status_filter", activeFilter);
     if (state.query) qs.set("search", state.query);
     if (state.icsToken) qs.set("token", state.icsToken);
 
     const projOpts =
       `<option value="">All projects</option>` +
       activeProjects()
-        .map((p) => `<option value="${esc(p.slug)}" ${state.lcmProject === p.slug ? "selected" : ""}>${esc(p.name)}</option>`)
+        .map((p) => `<option value="${esc(p.slug)}" ${projectSlug === p.slug ? "selected" : ""}>${esc(p.name)}</option>`)
         .join("");
 
-    canvas.innerHTML = `
-      <div class="page-hdr">
-        <div>
-          <h1>LCM Dissection</h1>
-          <p>${summary.blocks || 0} blocks · ${(summary.queued || 0) + (summary.redo || 0)} queued · ${summary.need || 0} needed · ${(summary.dissected || 0) + (summary.qc_passed || 0) + (summary.sequenced || 0)} captured</p>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button type="button" class="ghost-btn" id="btn-csv-in">Import CSV</button>
-          <a class="ghost-btn" href="/api/lcm/export.csv?${qs.toString()}" download style="text-decoration:none">Export CSV</a>
-        </div>
-      </div>
+    const summaryText = `${summary.blocks || 0} blocks · ${(summary.queued || 0) + (summary.redo || 0)} queued · ${summary.need || 0} needed · ${(summary.dissected || 0) + (summary.qc_passed || 0) + (summary.sequenced || 0)} captured`;
+
+    return `
+      ${
+        !embeddedInProject
+          ? `<div class="page-hdr">
+              <div>
+                <h1>LCM Dissection</h1>
+                <p>${summaryText}</p>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <button type="button" class="ghost-btn" id="btn-csv-in">Import CSV</button>
+                <a class="ghost-btn" href="/api/lcm/export.csv?${qs.toString()}" download style="text-decoration:none">Export CSV</a>
+              </div>
+            </div>`
+          : `<div class="toolbar-row" style="justify-content:space-between">
+              <span class="muted">${summaryText}</span>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <button type="button" class="ghost-btn" id="btn-proj-add-blk">+ Add Block</button>
+                <button type="button" class="ghost-btn" id="btn-csv-in">Import CSV</button>
+                <a class="ghost-btn" href="/api/lcm/export.csv?${qs.toString()}" download style="text-decoration:none">Export CSV</a>
+              </div>
+            </div>`
+      }
 
       <div class="toolbar-row">
-        <select class="text-in" id="sel-lcm-proj">${projOpts}</select>
+        ${!embeddedInProject ? `<select class="text-in" id="sel-lcm-proj">${projOpts}</select>` : ""}
         <div class="seg-group">
           ${[
             ["", "All"],
@@ -953,7 +1379,7 @@
           ]
             .map(
               ([k, lbl]) =>
-                `<button type="button" class="seg-btn ${state.lcmFilter === k ? "active" : ""}" data-lf="${k}">${lbl}</button>`
+                `<button type="button" class="seg-btn ${activeFilter === k ? "active" : ""}" data-lf="${k}">${lbl}</button>`
             )
             .join("")}
         </div>
@@ -968,7 +1394,7 @@
         !blocks.length
           ? `<div class="empty">
               <strong>No blocks in this view</strong>
-              Click "Add Block" in the top right or "Import CSV" to populate blocks and compartments.
+              Add a block or import a CSV inventory to track compartments.
             </div>`
           : `<div class="table-card">
               <table class="lcm-table">
@@ -983,7 +1409,7 @@
                   ${blocks
                     .map((b) => {
                       const sub = [
-                        !state.lcmProject ? b.project_slug.replace(/_/g, " ") : "",
+                        !projectSlug ? b.project_slug.replace(/_/g, " ") : "",
                         b.subgroup,
                         b.slide_id ? `Slide ${b.slide_id}` : "",
                       ]
@@ -1024,27 +1450,36 @@
             </div>`
       }
     `;
+  }
 
-    canvas.querySelector("#sel-lcm-proj").addEventListener("change", async (e) => {
+  function bindLcmMatrixControls(root, lcmData, projectSlug, embeddedInProject = false) {
+    const blocks = lcmData?.blocks || [];
+    root.querySelector("#sel-lcm-proj")?.addEventListener("change", async (e) => {
       state.lcmProject = e.target.value;
       await loadLcm();
       renderCanvas();
     });
-    canvas.querySelectorAll("[data-lf]").forEach((btn) =>
+    root.querySelector("#btn-proj-add-blk")?.addEventListener("click", () => openBlockSheet(null, projectSlug));
+    root.querySelectorAll("[data-lf]").forEach((btn) =>
       btn.addEventListener("click", async () => {
-        state.lcmFilter = btn.dataset.lf;
-        await loadLcm();
+        if (embeddedInProject) {
+          state.projectLcmFilter = btn.dataset.lf;
+          await loadProjectLcm(projectSlug);
+        } else {
+          state.lcmFilter = btn.dataset.lf;
+          await loadLcm();
+        }
         renderCanvas();
       })
     );
-    canvas.querySelector("#chk-quick").addEventListener("change", (e) => {
+    root.querySelector("#chk-quick")?.addEventListener("change", (e) => {
       state.lcmQuickTap = e.target.checked;
     });
-    canvas.querySelector("#btn-csv-in").addEventListener("click", openCsvImportSheet);
+    root.querySelector("#btn-csv-in")?.addEventListener("click", () => openCsvImportSheet(projectSlug));
 
-    canvas.querySelectorAll(".cell-btn").forEach((btn) =>
+    root.querySelectorAll(".cell-btn").forEach((btn) =>
       btn.addEventListener("click", async () => {
-        const block = state.lcm.blocks.find((x) => x.id === Number(btn.dataset.bref));
+        const block = blocks.find((x) => x.id === Number(btn.dataset.bref));
         if (!block) return;
         const comp = btn.dataset.comp;
         const existing = block.targets[comp];
@@ -1062,16 +1497,16 @@
       })
     );
 
-    canvas.querySelectorAll("[data-edit-block]").forEach((btn) =>
+    root.querySelectorAll("[data-edit-block]").forEach((btn) =>
       btn.addEventListener("click", () => {
-        const block = state.lcm.blocks.find((x) => x.id === Number(btn.dataset.editBlock));
+        const block = blocks.find((x) => x.id === Number(btn.dataset.editBlock));
         if (block) openBlockSheet(block);
       })
     );
 
-    canvas.querySelectorAll("[data-add-roi]").forEach((btn) =>
+    root.querySelectorAll("[data-add-roi]").forEach((btn) =>
       btn.addEventListener("click", () => {
-        const block = state.lcm.blocks.find((x) => x.id === Number(btn.dataset.addRoi));
+        const block = blocks.find((x) => x.id === Number(btn.dataset.addRoi));
         if (!block) return;
         openSheet(`Add ROI to ${block.block_id}`, `
           <form id="f-roi" class="modal-body">
@@ -1082,16 +1517,21 @@
               <button type="submit" class="primary-btn">Continue</button>
             </div>
           </form>
-        `, (root) => {
-          root.querySelector("#f-roi").addEventListener("submit", (e) => {
+        `, (mroot) => {
+          mroot.querySelector("#f-roi").addEventListener("submit", (e) => {
             e.preventDefault();
-            const comp = root.querySelector("#roi-name").value.trim().toUpperCase();
+            const comp = mroot.querySelector("#roi-name").value.trim().toUpperCase();
             closeSheet();
             if (comp) openLcmTargetSheet(block, comp, null);
           });
         });
       })
     );
+  }
+
+  function renderLcm(canvas) {
+    canvas.innerHTML = buildLcmMatrixHtml(state.lcm, state.lcmProject, state.lcmFilter, false);
+    bindLcmMatrixControls(canvas, state.lcm, state.lcmProject, false);
   }
 
   /* --- 5. PROTOCOLS GALLERY & FOCUSED RUNNER --- */
@@ -1138,6 +1578,22 @@
   function renderProtocolRunner(canvas) {
     const p = state.subProtocol;
     if (!p) return;
+
+    if (p.format === "html") {
+      const rawUrl = `/api/protocols/${encodeURIComponent(p.slug)}/raw`;
+      canvas.innerHTML = `
+        <div class="page-hdr">
+          <div>
+            <h1>${esc(p.title)}</h1>
+            <p>Interactive HTML Protocol · <code>${esc(p.filename || `${p.slug}.html`)}</code></p>
+          </div>
+          <a class="ghost-btn" href="${rawUrl}" target="_blank" rel="noopener" style="text-decoration:none">Open Full Tab ↗</a>
+        </div>
+        <iframe class="report-frame" src="${rawUrl}" title="${esc(p.title)}"></iframe>
+      `;
+      return;
+    }
+
     const run = state.currentRun;
     const n = run ? run.sample_count : state.previewCalc.samples;
     const ov = run ? run.overage_pct : state.previewCalc.overage;
@@ -1147,6 +1603,21 @@
 
     const blocksHtml = p.blocks
       .map((blk) => {
+        if (blk.type === "pcr_calculator") {
+          const ng = Math.max(0.0001, Number(state.pcrNg || 1));
+          const cyc = Math.round(22 - Math.log(ng) / Math.log(1.9));
+          return `<div class="sop-calc-card">
+            <div class="sop-calc-hdr">
+              <strong>PCR Cycle Calculator</strong>
+              <span class="muted">22 &minus; log(ng RNA) &divide; log(1.9)</span>
+              <div class="spacer"></div>
+              <label>Input RNA (ng / sample)
+                <input type="number" min="0.001" step="any" value="${state.pcrNg}" id="inp-pcr-ng" style="width:82px" />
+              </label>
+              <span class="chip blue" id="out-pcr-cycles" style="font-size:13px;padding:4px 10px">Recommended: ${cyc} cycles</span>
+            </div>
+          </div>`;
+        }
         if (blk.type === "heading") {
           if (blk.level === 1 && blk.text === p.title) return "";
           return `<div class="section-hdr" style="margin-top:10px"><h2>${esc(blk.text)}</h2></div>`;
@@ -1282,6 +1753,23 @@
 
     canvas.querySelector("#btn-sop-edit").addEventListener("click", () => openProtocolEditorSheet(p));
 
+    const pcrInp = canvas.querySelector("#inp-pcr-ng");
+    if (pcrInp) {
+      pcrInp.addEventListener("input", () => {
+        const ng = Number(pcrInp.value);
+        state.pcrNg = pcrInp.value;
+        const outEl = canvas.querySelector("#out-pcr-cycles");
+        if (outEl) {
+          if (ng > 0) {
+            const cyc = Math.round(22 - Math.log(ng) / Math.log(1.9));
+            outEl.textContent = `Recommended: ${cyc} cycles`;
+          } else {
+            outEl.textContent = "Enter ng > 0";
+          }
+        }
+      });
+    }
+
     // Dilution helper
     const updDil = () => {
       const c1 = Number(canvas.querySelector("#dc-c1").value);
@@ -1383,7 +1871,8 @@
     });
   }
 
-  function openTaskSheet(existing = null) {
+  function openTaskSheet(existing = null, isNewPreset = false) {
+    const isEdit = Boolean(existing && existing.id && !isNewPreset);
     const t = existing || {
       title: "",
       scheduled_date: todayIso(),
@@ -1404,7 +1893,7 @@
         .map((p) => `<option value="${esc(p.slug)}" ${p.slug === t.protocol_slug ? "selected" : ""}>${esc(p.title)}</option>`)
         .join("");
 
-    openSheet(existing ? "Edit Task" : "New Bench Task", `
+    openSheet(isEdit ? "Edit Task" : "New Bench Task", `
       <form id="f-task" class="modal-body">
         <label class="field">Task
           <input type="text" id="tk-title" value="${esc(t.title)}" placeholder="e.g. Stain batch B05 PEN slides" required autofocus />
@@ -1419,7 +1908,7 @@
         <label class="field">Notes <input type="text" id="tk-notes" value="${esc(t.notes || "")}" placeholder="Optional note" /></label>
         <div class="modal-btns">
           <button type="button" class="ghost-btn" id="tk-cancel">Cancel</button>
-          <button type="submit" class="primary-btn">${existing ? "Save" : "Add Task"}</button>
+          <button type="submit" class="primary-btn">${isEdit ? "Save" : "Add Task"}</button>
         </div>
       </form>
     `, (root) => {
@@ -1435,10 +1924,10 @@
           protocol_slug: root.querySelector("#tk-sop").value,
           notes: root.querySelector("#tk-notes").value,
         };
-        if (existing) await api(`/api/tasks/${existing.id}`, { method: "PATCH", body: payload });
+        if (isEdit) await api(`/api/tasks/${existing.id}`, { method: "PATCH", body: payload });
         else await api("/api/tasks", { method: "POST", body: payload });
         closeSheet();
-        toast(existing ? "Task updated" : "Task added");
+        toast(isEdit ? "Task updated" : "Task added");
         await loadAll();
       });
     });
@@ -1661,8 +2150,8 @@
     }, true);
   }
 
-  function openBlockSheet(existing = null) {
-    const defProj = state.lcmProject || activeProjects()[0]?.slug || "";
+  function openBlockSheet(existing = null, forcedProjectSlug = "") {
+    const defProj = forcedProjectSlug || state.lcmProject || activeProjects()[0]?.slug || "";
     const projOpts = activeProjects()
       .map((p) => `<option value="${esc(p.slug)}" ${(existing?.project_slug || defProj) === p.slug ? "selected" : ""}>${esc(p.name)}</option>`)
       .join("");
@@ -1842,8 +2331,8 @@
     }, true);
   }
 
-  function openCsvImportSheet() {
-    const defProj = state.lcmProject || activeProjects()[0]?.slug || "";
+  function openCsvImportSheet(forcedProjectSlug = "") {
+    const defProj = forcedProjectSlug || state.lcmProject || activeProjects()[0]?.slug || "";
     const projOpts = activeProjects()
       .map((p) => `<option value="${esc(p.slug)}" ${defProj === p.slug ? "selected" : ""}>${esc(p.name)}</option>`)
       .join("");
@@ -2251,6 +2740,10 @@
       } else if (state.view === "lcm") openBlockSheet(null);
       else if (state.view === "protocols") {
         if (state.subProtocol) {
+          if (state.subProtocol.format === "html") {
+            window.open(`/api/protocols/${encodeURIComponent(state.subProtocol.slug)}/raw`, "_blank", "noopener");
+            return;
+          }
           if (state.currentRun) {
             await api(`/api/runs/${state.currentRun.id}`, {
               method: "PATCH",
@@ -2326,6 +2819,9 @@
       clearTimeout(sDeb);
       sDeb = setTimeout(async () => {
         if (state.view === "lcm") await loadLcm();
+        else if (state.view === "projects" && state.subProject && state.projectTab === "lcm") {
+          await loadProjectLcm(state.subProject);
+        }
         renderCanvas();
       }, 150);
     });

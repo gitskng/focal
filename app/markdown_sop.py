@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import re
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 from .db import get_paths
 
 SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$|^_[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}$")
+PCR_CALC_COMMENT_RE = re.compile(r"<!--\s*(?:calculator:\s*)?pcr_cycles\s*-->", re.IGNORECASE)
 
 # Matches e.g. "1 hr 30 min", "15 min", "45 sec", "2.5 hr", "[10m]", "(30s)"
 COMPOUND_TIME_RE = re.compile(
@@ -28,6 +30,26 @@ def slugify(name: str) -> str:
     if not s or not SLUG_RE.match(s):
         raise ValueError("Invalid protocol slug")
     return s
+
+
+def _resolve_existing_protocol(slug: str) -> Path | None:
+    if not SLUG_RE.match(slug):
+        raise ValueError(f"Invalid protocol slug: {slug}")
+    pdir = get_paths()["protocols_dir"].resolve()
+    direct_md = (pdir / f"{slug}.md").resolve()
+    if direct_md.is_relative_to(pdir) and direct_md.is_file():
+        return direct_md
+    direct_html = (pdir / f"{slug}.html").resolve()
+    if direct_html.is_relative_to(pdir) and direct_html.is_file():
+        return direct_html
+    for cand in sorted([*pdir.glob("*.md"), *pdir.glob("*.html")]):
+        try:
+            cslug = cand.stem if SLUG_RE.match(cand.stem) else slugify(cand.stem)
+        except ValueError:
+            continue
+        if cslug == slug and cand.resolve().is_relative_to(pdir):
+            return cand.resolve()
+    return None
 
 
 def _protocol_path(slug: str) -> Path:
@@ -127,7 +149,13 @@ def parse_protocol_markdown(slug: str, raw: str) -> dict[str, Any]:
         line = lines[i]
         stripped = line.strip()
 
-        if not stripped or stripped.startswith("<!--"):
+        if not stripped:
+            i += 1
+            continue
+
+        if stripped.startswith("<!--"):
+            if PCR_CALC_COMMENT_RE.search(stripped):
+                blocks.append({"type": "pcr_calculator"})
             i += 1
             continue
 
@@ -260,6 +288,7 @@ def parse_protocol_markdown(slug: str, raw: str) -> dict[str, Any]:
 
     return {
         "slug": slug,
+        "format": "markdown",
         "title": title,
         "version": version,
         "category": category,
@@ -274,17 +303,59 @@ def parse_protocol_markdown(slug: str, raw: str) -> dict[str, Any]:
     }
 
 
+def _parse_html_protocol(slug: str, raw: str) -> dict[str, Any]:
+    title = ""
+    for pat in (r"<strong>(.*?)</strong>", r"<title[^>]*>(.*?)</title>", r"<h1[^>]*>(.*?)</h1>"):
+        m = re.search(pat, raw[:8192], re.IGNORECASE | re.DOTALL)
+        if m:
+            cand = html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip()
+            if cand and len(cand) <= 120:
+                title = cand
+                break
+    if not title:
+        title = slug.replace("_", " ").replace("-", " ").title()
+    step_cnt = len(re.findall(r'type=["\']?checkbox["\']?', raw, re.IGNORECASE))
+    calc_cnt = len(re.findall(r"<form\b", raw, re.IGNORECASE))
+    return {
+        "slug": slug,
+        "format": "html",
+        "title": title,
+        "version": "HTML",
+        "category": "Interactive HTML",
+        "tags": ["HTML"],
+        "step_count": step_cnt,
+        "calculator_count": calc_cnt,
+        "default_overage_pct": 10.0,
+        "steps": [],
+        "calculators": [],
+        "blocks": [],
+        "raw": raw,
+    }
+
+
 def list_protocols() -> list[dict[str, Any]]:
     pdir = get_paths()["protocols_dir"]
     items = []
-    for path in sorted(pdir.glob("*.md"), key=lambda p: (p.name.startswith("_"), p.name.lower())):
-        slug = path.stem
-        if not SLUG_RE.match(slug):
+    seen: set[str] = set()
+    files = sorted(
+        [*pdir.glob("*.md"), *pdir.glob("*.html")],
+        key=lambda p: (p.name.startswith("_"), p.suffix.lower() == ".html", p.name.lower()),
+    )
+    for path in files:
+        try:
+            slug = path.stem if SLUG_RE.match(path.stem) else slugify(path.stem)
+        except ValueError:
             continue
-        parsed = parse_protocol_markdown(slug, path.read_text(encoding="utf-8", errors="replace"))
+        if slug in seen:
+            continue
+        seen.add(slug)
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        parsed = _parse_html_protocol(slug, raw) if path.suffix.lower() == ".html" else parse_protocol_markdown(slug, raw)
         items.append(
             {
                 "slug": parsed["slug"],
+                "format": parsed["format"],
+                "filename": path.name,
                 "title": parsed["title"],
                 "version": parsed["version"],
                 "category": parsed["category"],
@@ -298,11 +369,21 @@ def list_protocols() -> list[dict[str, Any]]:
 
 
 def get_protocol(slug: str) -> dict[str, Any] | None:
-    path = _protocol_path(slug)
-    if not path.is_file():
+    path = _resolve_existing_protocol(slug)
+    if not path:
         return None
     raw = path.read_text(encoding="utf-8", errors="replace")
-    return parse_protocol_markdown(slug, raw)
+    if path.suffix.lower() == ".html":
+        out = _parse_html_protocol(slug, raw)
+        out["filename"] = path.name
+        return out
+    out = parse_protocol_markdown(slug, raw)
+    out["filename"] = path.name
+    return out
+
+
+def get_protocol_file_path(slug: str) -> Path | None:
+    return _resolve_existing_protocol(slug)
 
 
 def save_protocol(slug_or_title: str, content: str, is_new: bool = False) -> dict[str, Any]:
@@ -317,6 +398,6 @@ def save_protocol(slug_or_title: str, content: str, is_new: bool = False) -> dic
 
 
 def delete_protocol(slug: str) -> None:
-    path = _protocol_path(slug)
-    if path.is_file():
+    path = _resolve_existing_protocol(slug)
+    if path and path.is_file():
         path.unlink()
