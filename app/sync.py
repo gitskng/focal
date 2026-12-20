@@ -21,6 +21,7 @@ from .db import (
     connect,
     get_lcm_matrix,
     get_paths,
+    get_project_rnaseq_summary,
     get_rnaseq_view,
     list_projects,
     now_iso,
@@ -1029,9 +1030,58 @@ def _discover_rnaseq_enrichment() -> tuple[dict[str, int], dict[int, int], dict[
         except OSError:
             pass
 
+    def _add_ana_id(pslug: str, raw_id: str) -> None:
+        c = (raw_id or "").strip().strip('"')
+        if not c:
+            return
+        ana_sids[pslug].add(c)
+        if len(c) >= 6 and c[:6].isdigit():
+            ana_stts[pslug].add(int(c[:6]))
+
+    # 1. Unknown_Primary: prefer post-QC INCLUDE working set in input/discovery/metadata.csv (368 libs; SU002_B1 TUM dropped)
+    up_meta = projects_dir / "Unknown_Primary" / "input" / "discovery" / "metadata.csv"
+    up_counts = projects_dir / "Unknown_Primary" / "input" / "discovery" / "counts.csv"
+    if up_meta.is_file():
+        _assert_not_restricted(up_meta)
+        try:
+            with up_meta.open("r", encoding="utf-8", errors="replace") as fh:
+                for r in csv.DictReader(fh):
+                    sid = (r.get("") or r.get("library") or "").strip()
+                    rem = (r.get("remark") or "").strip()
+                    blk = (r.get("block_id") or "").strip()
+                    dtype = (r.get("dissection_type") or "").strip().upper()
+                    if not rem.startswith("INCLUDE"):
+                        continue
+                    if blk == "SU002_B1" and dtype == "TUM":
+                        continue
+                    _add_ana_id("Unknown_Primary", sid)
+        except OSError:
+            pass
+    elif up_counts.is_file():
+        _assert_not_restricted(up_counts)
+        try:
+            with up_counts.open("r", encoding="utf-8", errors="replace") as fh:
+                for col in next(csv.reader(fh), [])[1:]:
+                    _add_ana_id("Unknown_Primary", col)
+        except OSError:
+            pass
+
+    # 2. Nasal_Polyp: prefer post-QC selected matrices in 2_bioinformatics/split/NP_AP_*_QC/
+    np_lcm_qc = projects_dir / "Nasal_Polyp" / "2_bioinformatics" / "split" / "NP_AP_LCM_QC" / "NP_AP_LCM_selected_gene_counts.csv"
+    np_bulk_qc = projects_dir / "Nasal_Polyp" / "2_bioinformatics" / "split" / "NP_AP_Bulk_QC" / "NP_AP_Bulk_selected_gene_counts.csv"
+    np_raw_counts = projects_dir / "Nasal_Polyp" / "2_bioinformatics" / "input" / "gene_counts.csv"
+    np_sources = [f for f in (np_lcm_qc, np_bulk_qc) if f.is_file()] or ([np_raw_counts] if np_raw_counts.is_file() else [])
+    for cf in np_sources:
+        _assert_not_restricted(cf)
+        try:
+            with cf.open("r", encoding="utf-8", errors="replace") as fh:
+                for col in next(csv.reader(fh), [])[1:]:
+                    _add_ana_id("Nasal_Polyp", col)
+        except OSError:
+            pass
+
+    # 3. Sinonasal_Malignancies, Sequencing_First, Liposarcoma
     known_count_relpaths: dict[str, list[str]] = {
-        "Unknown_Primary": ["input/discovery/counts.csv"],
-        "Nasal_Polyp": ["2_bioinformatics/input/gene_counts.csv"],
         "Sinonasal_Malignancies": [
             "2_bioinformatics/input/cohort/bulk/bulk_gene_counts.csv",
             "2_bioinformatics/input/cohort/lcm/lcm_gene_counts.csv",
@@ -1052,12 +1102,7 @@ def _discover_rnaseq_enrichment() -> tuple[dict[str, int], dict[int, int], dict[
                 with cf.open("r", encoding="utf-8", errors="replace") as fh:
                     hdr = next(csv.reader(fh), [])
                 for col in hdr[1:]:
-                    c = col.strip().strip('"')
-                    if not c:
-                        continue
-                    ana_sids[pslug].add(c)
-                    if len(c) >= 6 and c[:6].isdigit():
-                        ana_stts[pslug].add(int(c[:6]))
+                    _add_ana_id(pslug, col)
             except OSError:
                 pass
 
@@ -1407,6 +1452,48 @@ def export_rnaseq_csv(
                 1 if lib["in_analysis"] else 0,
                 lib["old_id"],
                 lib["notes"],
+            ]
+        )
+    return buf.getvalue()
+
+
+def export_project_block_summary_csv(project_slug: str, cohort: str | None = None) -> str:
+    summary = get_project_rnaseq_summary(project_slug=project_slug, cohort=cohort)
+    comps = summary["compartments"]
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "project_slug",
+            "block_id",
+            "cohort",
+            "block_year",
+            "dissection_complete",
+            "prepared",
+            "sequenced",
+            "unsequenced",
+            "in_analysis",
+            *[f"{c}_in_analysis" for c in comps],
+            *[f"{c}_prepared" for c in comps],
+            "remark",
+        ]
+    )
+    for blk in summary["lcm_blocks"]:
+        cmap = {c["compartment"]: c for c in blk["compartments"]}
+        writer.writerow(
+            [
+                summary["project_slug"],
+                blk["block_id"],
+                blk["cohort"],
+                blk["block_year"] if blk["block_year"] is not None else "",
+                "complete" if blk["dissection_complete"] else "incomplete",
+                blk["prepared"],
+                blk["sequenced"],
+                blk["unsequenced"],
+                blk["in_analysis"],
+                *[cmap.get(c, {}).get("in_analysis", 0) for c in comps],
+                *[cmap.get(c, {}).get("prepared", 0) for c in comps],
+                blk["remark"],
             ]
         )
     return buf.getvalue()

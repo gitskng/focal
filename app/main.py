@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, markdown_sop, sync
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.5.1"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -794,6 +794,43 @@ def api_export_rnaseq_csv(
         parts.append(project_slug)
     parts.append(db.today_iso())
     fname = "_".join(parts) + ".csv"
+    return PlainTextResponse(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.get("/api/projects/{slug}/rnaseq-summary")
+def api_get_project_rnaseq_summary(slug: str, cohort: str | None = None):
+    try:
+        return db.get_project_rnaseq_summary(project_slug=slug, cohort=cohort or None)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.put("/api/rnaseq/blocks")
+async def api_upsert_rnaseq_block_status(request: Request):
+    body = await request.json()
+    try:
+        return db.upsert_rnaseq_block_status(
+            project_slug=str(body.get("project_slug") or ""),
+            block_id=str(body.get("block_id") or ""),
+            dissection_complete=body.get("dissection_complete") if "dissection_complete" in body else None,
+            remark=body.get("remark") if "remark" in body else None,
+        )
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/projects/{slug}/rnaseq-blocks.csv")
+def api_export_project_block_summary_csv(slug: str, cohort: str | None = None):
+    try:
+        csv_data = sync.export_project_block_summary_csv(project_slug=slug, cohort=cohort or None)
+    except Exception as exc:
+        raise _handle_err(exc)
+    suffix = f"_{cohort.lower()}" if cohort else ""
+    fname = f"focal_rnaseq_blocks_{slug}{suffix}_{db.today_iso()}.csv"
     return PlainTextResponse(
         content=csv_data,
         media_type="text/csv; charset=utf-8",

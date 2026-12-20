@@ -83,6 +83,9 @@ def test_zero_leak_before_login_and_registration_lock(isolated_env):
     assert client.get("/api/calendar.ics").status_code == 401
     assert client.get("/api/rnaseq").status_code == 401
     assert client.get("/api/rnaseq/export.csv").status_code == 401
+    assert client.get("/api/projects/Cohort_Alpha/rnaseq-summary").status_code == 401
+    assert client.put("/api/rnaseq/blocks", json={"project_slug": "Cohort_Alpha", "block_id": "B1"}).status_code == 401
+    assert client.get("/api/projects/Cohort_Alpha/rnaseq-blocks.csv").status_code == 401
 
     # First account succeeds and locks public registration
     admin = _setup_admin(client, "alice", "secret123")
@@ -485,3 +488,50 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
     # Re-login and delete test library
     client.post("/api/auth/login", json={"username": "alice", "password": "secret123"})
     assert client.delete(f"/api/rnaseq/libraries/{lib_id}").status_code == 200
+
+    # Mark 250010_01_10A_EPI as in_analysis=True and verify per-project RNA-Seq summary + block checklist & remark
+    epi_lib_id = up_view["libraries"][1]["id"]
+    assert client.patch(f"/api/rnaseq/libraries/{epi_lib_id}", json={"in_analysis": True}).status_code == 200
+
+    # Toggle dissection_complete checkbox and remark independently on block 01_10A
+    r_chk = client.put(
+        "/api/rnaseq/blocks",
+        json={"project_slug": "Unknown_Primary", "block_id": "01_10A", "dissection_complete": True},
+    )
+    assert r_chk.status_code == 200
+    assert r_chk.json()["dissection_complete"] is True
+    r_rem = client.put(
+        "/api/rnaseq/blocks",
+        json={"project_slug": "Unknown_Primary", "block_id": "01_10A", "remark": "EPI usable; STROMA not required"},
+    )
+    assert r_rem.status_code == 200
+    assert r_rem.json()["dissection_complete"] is True
+    assert r_rem.json()["remark"] == "EPI usable; STROMA not required"
+
+    # Re-importing the workbook preserves manual block completion & remarks
+    reimp = client.post(
+        "/api/rnaseq/import?filename=raw_library_prep_summary.xlsx",
+        content=xlsx_bytes,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert reimp.status_code == 200
+    assert client.patch(f"/api/rnaseq/libraries/{epi_lib_id}", json={"in_analysis": True}).status_code == 200
+
+    proj_sum = client.get("/api/projects/Unknown_Primary/rnaseq-summary").json()
+    assert proj_sum["overview"]["lcm"]["prepared"] == 3
+    assert proj_sum["overview"]["lcm"]["sequenced"] == 1
+    assert proj_sum["overview"]["lcm"]["unsequenced"] == 2
+    assert proj_sum["overview"]["lcm"]["in_analysis"] == 1
+    assert proj_sum["overview"]["lcm"]["complete_blocks"] == 1
+    assert proj_sum["overview"]["lcm"]["incomplete_blocks"] == 2
+    assert proj_sum["overview"]["bulk"]["prepared"] == 0
+    assert [b["block_id"] for b in proj_sum["lcm_blocks"]] == ["01_02A", "01_10A", "STF001_A2"]
+    blk_10a = proj_sum["lcm_blocks"][1]
+    assert blk_10a["dissection_complete"] is True
+    assert blk_10a["remark"] == "EPI usable; STROMA not required"
+    assert blk_10a["in_analysis"] == 1
+
+    blk_csv = client.get("/api/projects/Unknown_Primary/rnaseq-blocks.csv").text
+    assert "01_10A" in blk_csv
+    assert "complete" in blk_csv
+    assert "EPI usable; STROMA not required" in blk_csv

@@ -271,6 +271,18 @@ CREATE TABLE IF NOT EXISTS rnaseq_libraries (
 
 CREATE INDEX IF NOT EXISTS idx_rnaseq_proj_type ON rnaseq_libraries(project_slug, lib_type, block_id);
 CREATE INDEX IF NOT EXISTS idx_rnaseq_status ON rnaseq_libraries(status);
+
+CREATE TABLE IF NOT EXISTS rnaseq_block_status (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_slug TEXT NOT NULL REFERENCES projects(slug) ON DELETE CASCADE,
+    block_id TEXT NOT NULL,
+    dissection_complete INTEGER NOT NULL DEFAULT 0,
+    remark TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(project_slug, block_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rnaseq_block_status_proj ON rnaseq_block_status(project_slug);
 """
 
 DEFAULT_TEMPLATES = [
@@ -1256,6 +1268,220 @@ def get_rnaseq_view(
         "cohort_counts": cohort_counts,
         "status_counts": status_counts,
         "compartment_counts": compartment_counts,
+    }
+
+
+def upsert_rnaseq_block_status(
+    project_slug: str,
+    block_id: str,
+    dissection_complete: bool | None = None,
+    remark: str | None = None,
+) -> dict[str, Any]:
+    ps = (project_slug or "").strip()
+    bid = (block_id or "").strip()
+    if not ps:
+        raise ValueError("project_slug is required")
+    if not bid or "/" in bid or "\\" in bid:
+        raise ValueError("Valid de-identified block_id is required")
+
+    ts = now_iso()
+    with connect() as conn:
+        if not conn.execute("SELECT slug FROM projects WHERE slug = ?", (ps,)).fetchone():
+            raise KeyError(f"Unknown project: {ps}")
+        existing = conn.execute(
+            "SELECT * FROM rnaseq_block_status WHERE project_slug = ? AND block_id = ?",
+            (ps, bid),
+        ).fetchone()
+        comp_val = (
+            (1 if bool(dissection_complete) else 0)
+            if dissection_complete is not None
+            else (existing["dissection_complete"] if existing else 0)
+        )
+        rem_val = (
+            str(remark).strip()
+            if remark is not None
+            else (existing["remark"] if existing else "")
+        )
+        conn.execute(
+            """
+            INSERT INTO rnaseq_block_status (project_slug, block_id, dissection_complete, remark, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(project_slug, block_id) DO UPDATE SET
+                dissection_complete = excluded.dissection_complete,
+                remark = excluded.remark,
+                updated_at = excluded.updated_at
+            """,
+            (ps, bid, comp_val, rem_val, ts),
+        )
+        row = conn.execute(
+            "SELECT * FROM rnaseq_block_status WHERE project_slug = ? AND block_id = ?",
+            (ps, bid),
+        ).fetchone()
+        assert row is not None
+        d = dict(row)
+        d["dissection_complete"] = bool(d["dissection_complete"])
+        return d
+
+
+def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> dict[str, Any]:
+    ps = (project_slug or "").strip()
+    norm_cohort = (cohort or "").strip().upper()
+    with connect() as conn:
+        prow = conn.execute("SELECT slug, name FROM projects WHERE slug = ?", (ps,)).fetchone()
+        if not prow:
+            raise KeyError(f"Unknown project: {ps}")
+        lib_rows = conn.execute(
+            "SELECT * FROM rnaseq_libraries WHERE project_slug = ?",
+            (ps,),
+        ).fetchall()
+        bstat_rows = conn.execute(
+            "SELECT block_id, dissection_complete, remark, updated_at FROM rnaseq_block_status WHERE project_slug = ?",
+            (ps,),
+        ).fetchall()
+
+    all_libs = [_row_to_rnaseq_lib(r) for r in lib_rows]
+    block_notes: dict[str, dict[str, Any]] = {
+        r["block_id"]: {
+            "dissection_complete": bool(r["dissection_complete"]),
+            "remark": r["remark"] or "",
+            "updated_at": r["updated_at"] or "",
+        }
+        for r in bstat_rows
+    }
+
+    # Cohort breakdown across the whole project (e.g. HNSCCUP vs TONSIL in Unknown_Primary)
+    cohort_map: dict[str, int] = {}
+    for lib in all_libs:
+        if lib["cohort"]:
+            cohort_map[lib["cohort"]] = cohort_map.get(lib["cohort"], 0) + 1
+    cohort_counts = (
+        [{"cohort": k, "count": v} for k, v in sorted(cohort_map.items(), key=lambda kv: (-kv[1], kv[0]))]
+        if len(cohort_map) > 1
+        else []
+    )
+    valid_cohorts = {c["cohort"] for c in cohort_counts}
+    eff_cohort = norm_cohort if norm_cohort in valid_cohorts else ""
+    scoped_libs = [x for x in all_libs if not eff_cohort or x["cohort"] == eff_cohort]
+
+    def _summarize_slice(items: list[dict[str, Any]]) -> dict[str, int]:
+        blocks = {x["block_id"] for x in items}
+        prep = len(items)
+        seq = sum(1 for x in items if x["status"] == "sequenced")
+        pend = sum(1 for x in items if x["status"] == "prepped")
+        hld = sum(1 for x in items if x["status"] == "hold")
+        ana = sum(1 for x in items if x["in_analysis"])
+        return {
+            "blocks": len(blocks),
+            "prepared": prep,
+            "sequenced": seq,
+            "unsequenced": prep - seq,
+            "pending_pool": pend,
+            "hold": hld,
+            "in_analysis": ana,
+        }
+
+    lcm_libs = [x for x in scoped_libs if x["lib_type"] == "LCM"]
+    bulk_libs = [x for x in scoped_libs if x["lib_type"] == "BULK"]
+
+    tot_ov = _summarize_slice(scoped_libs)
+    lcm_ov = _summarize_slice(lcm_libs)
+    bulk_ov = _summarize_slice(bulk_libs)
+
+    # Order observed LCM compartments by frequency
+    comp_freq: dict[str, int] = {}
+    for x in lcm_libs:
+        c = x["compartment"] or "ROI"
+        comp_freq[c] = comp_freq.get(c, 0) + 1
+    ordered_compartments = [k for k, _ in sorted(comp_freq.items(), key=lambda kv: (-kv[1], kv[0]))]
+    comp_order_idx = {c: i for i, c in enumerate(ordered_compartments)}
+
+    # Group LCM libraries by block_id
+    by_block: dict[str, list[dict[str, Any]]] = {}
+    for x in lcm_libs:
+        by_block.setdefault(x["block_id"], []).append(x)
+
+    lcm_blocks_out: list[dict[str, Any]] = []
+    complete_blocks = 0
+    for bid in sorted(by_block.keys(), key=natural_sort_key):
+        blibs = sorted(
+            by_block[bid],
+            key=lambda x: (
+                comp_order_idx.get(x["compartment"], 999),
+                x["compartment"],
+                x["stt"] if x["stt"] is not None else 0,
+                x["sample_id"],
+            ),
+        )
+        bmeta = block_notes.get(bid, {"dissection_complete": False, "remark": "", "updated_at": ""})
+        is_comp = bool(bmeta["dissection_complete"])
+        if is_comp:
+            complete_blocks += 1
+
+        per_comp: dict[str, dict[str, int]] = {}
+        for x in blibs:
+            c = x["compartment"] or "ROI"
+            entry = per_comp.setdefault(c, {"compartment": c, "prepared": 0, "sequenced": 0, "in_analysis": 0})
+            entry["prepared"] += 1
+            if x["status"] == "sequenced":
+                entry["sequenced"] += 1
+            if x["in_analysis"]:
+                entry["in_analysis"] += 1
+
+        comp_list = sorted(
+            per_comp.values(),
+            key=lambda e: (comp_order_idx.get(e["compartment"], 999), e["compartment"]),
+        )
+        prep_n = len(blibs)
+        seq_n = sum(1 for x in blibs if x["status"] == "sequenced")
+        pend_n = sum(1 for x in blibs if x["status"] == "prepped")
+        hold_n = sum(1 for x in blibs if x["status"] == "hold")
+        ana_n = sum(1 for x in blibs if x["in_analysis"])
+        cohorts_here = sorted({x["cohort"] for x in blibs if x["cohort"]})
+        years_here = [x["block_year"] for x in blibs if x["block_year"] is not None]
+
+        lcm_blocks_out.append(
+            {
+                "block_id": bid,
+                "cohort": "/".join(cohorts_here),
+                "block_year": years_here[0] if years_here else None,
+                "dissection_complete": is_comp,
+                "remark": bmeta["remark"],
+                "prepared": prep_n,
+                "sequenced": seq_n,
+                "unsequenced": prep_n - seq_n,
+                "pending_pool": pend_n,
+                "hold": hold_n,
+                "in_analysis": ana_n,
+                "compartments": comp_list,
+                "libraries": blibs,
+            }
+        )
+
+    lcm_ov["complete_blocks"] = complete_blocks
+    lcm_ov["incomplete_blocks"] = len(lcm_blocks_out) - complete_blocks
+
+    bulk_libs_sorted = sorted(
+        bulk_libs,
+        key=lambda x: (
+            natural_sort_key(x["block_id"]),
+            x["stt"] if x["stt"] is not None else 0,
+            x["sample_id"],
+        ),
+    )
+
+    return {
+        "project_slug": ps,
+        "project_name": prow["name"],
+        "active_cohort": eff_cohort,
+        "cohort_counts": cohort_counts,
+        "overview": {
+            "total": tot_ov,
+            "lcm": lcm_ov,
+            "bulk": bulk_ov,
+        },
+        "compartments": ordered_compartments,
+        "lcm_blocks": lcm_blocks_out,
+        "bulk_libraries": bulk_libs_sorted,
     }
 
 
