@@ -1,0 +1,64 @@
+name: Focal Desktop & Tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies & run pytest
+        run: |
+          python -m pip install -e ".[dev]"
+          pytest -v
+
+  package-mac:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Focal.app and macOS DMG
+        run: bash desktop/mac/build.sh output release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Focal-macOS-arm64
+          path: release/Focal-macOS-*.dmg
+          if-no-files-found: error
+      - name: Publish macOS DMG to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/Focal-macOS-*.dmg
+
+  package-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Focal.exe (WinForms + WebView2)
+        shell: powershell
+        run: |
+          .\desktop\windows\build.ps1 -OutputDir output -NoShortcut
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Compress-Archive -Path output\* -DestinationPath release\Focal-Windows-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Focal-Windows-x64
+          path: release/Focal-Windows-x64.zip
+          if-no-files-found: error
+      - name: Publish Windows ZIP to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/Focal-Windows-x64.zip

@@ -1,0 +1,19 @@
+# Private database, user sessions, and user-created protocols
+data/
+protocols/users/
+protocols/*.md
+!protocols/_example_sop.md
+
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local environment & build outputs
+.env
+*.env
+output/
+release/
+dist/
+.DS_Store

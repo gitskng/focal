@@ -1,0 +1,2394 @@
+/* Focal — Peek-inspired Clean UI & Apple Applet Frontend */
+(() => {
+  "use strict";
+
+  const STATUS_META = {
+    need: { label: "Need", cls: "st-need" },
+    queued: { label: "Queued", cls: "st-queued" },
+    redo: { label: "Redo", cls: "st-redo" },
+    hold: { label: "On hold", cls: "st-hold" },
+    dissected: { label: "Dissected", cls: "st-dissected" },
+    qc_passed: { label: "QC pass", cls: "st-qc_passed" },
+    sequenced: { label: "Sequenced", cls: "st-sequenced" },
+  };
+  const QUICK_CYCLE = ["need", "queued", "dissected", "qc_passed", "sequenced"];
+
+  const state = {
+    view: "today",          // today | experiments | projects | lcm | protocols
+    subProject: null,       // slug when drilled into a project
+    subProtocol: null,      // protocol object when drilled into a protocol
+    query: "",
+    taskScope: "today",     // today | week | all
+    showArchived: false,
+    lcmProject: "",
+    lcmFilter: "",          // "" | action_needed | queue_only | have | hold
+    lcmQuickTap: false,
+    briefing: null,
+    projects: [],
+    templates: [],
+    experiments: [],
+    tasks: [],
+    lcm: { compartments: [], blocks: [], summary: {} },
+    protocols: [],
+    protocolRuns: [],
+    currentRun: null,
+    previewCalc: { samples: 8, overage: 10 },
+    previewSteps: new Set(),
+    timers: [],
+    user: null,
+    serverShellVersion: 3,
+    icsToken: "",
+  };
+
+  const $ = (s) => document.querySelector(s);
+  const $$ = (s) => Array.from(document.querySelectorAll(s));
+
+  function esc(v) {
+    return String(v ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function todayIso() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  function niceDate(iso) {
+    try {
+      const d = new Date(`${iso}T00:00:00`);
+      return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+    } catch (_) {
+      return iso;
+    }
+  }
+
+  let toastT = null;
+  function toast(msg) {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.hidden = false;
+    clearTimeout(toastT);
+    toastT = setTimeout(() => (el.hidden = true), 2400);
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      method: opts.method || "GET",
+      headers: Object.assign({ "Content-Type": "application/json" }, opts.headers || {}),
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    if (res.status === 401 && !path.startsWith("/api/auth/")) {
+      showAuthScreen(false);
+      throw new Error("Sign in required");
+    }
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        msg = j.detail || msg;
+      } catch (_) {}
+      toast(msg);
+      throw new Error(msg);
+    }
+    const ct = res.headers.get("content-type") || "";
+    return ct.includes("application/json") ? res.json() : res.text();
+  }
+
+  /* --- Clean Apple-Style Modal Sheet --- */
+  function openSheet(title, html, onMount, wide = false) {
+    $("#modal-title").textContent = title;
+    $("#modal-body").innerHTML = html;
+    $("#modal-card").classList.toggle("wide", wide);
+    $("#modal-bg").classList.add("show");
+    if (onMount) onMount($("#modal-body"));
+  }
+
+  function closeSheet() {
+    $("#modal-bg").classList.remove("show");
+    $("#modal-body").innerHTML = "";
+  }
+
+  function showAuthScreen(setupRequired) {
+    closeSheet();
+    $("#shell").hidden = true;
+    $("#auth-screen").hidden = false;
+    $("#auth-error").hidden = true;
+    $("#auth-setup-extra").hidden = !setupRequired;
+    $("#auth-subtitle").textContent = setupRequired
+      ? "Create your administrator account (locks public registration)"
+      : "Sign in to access your synced lab workspace";
+    $("#auth-submit").textContent = setupRequired ? "Create Admin Account" : "Sign In";
+    $("#auth-form").dataset.mode = setupRequired ? "setup" : "login";
+    setTimeout(() => $("#auth-user")?.focus(), 40);
+  }
+
+  /* --- Theme (Light default like Peek, crisp Dark toggle) --- */
+  function applyTheme(dark) {
+    document.documentElement.classList.toggle("dark", dark);
+    $("#theme-icon").innerHTML = `<use href="${dark ? "#i-sun" : "#i-moon"}" />`;
+    $("#meta-theme-color").setAttribute("content", dark ? "#1d1d1f" : "#ffffff");
+    localStorage.setItem("focal_dark", dark ? "1" : "0");
+  }
+
+  function initTheme() {
+    const saved = localStorage.getItem("focal_dark");
+    const dark = saved !== null ? saved === "1" : false;
+    applyTheme(dark);
+    $("#btn-theme").addEventListener("click", () => {
+      applyTheme(!document.documentElement.classList.contains("dark"));
+    });
+  }
+
+  /* --- Timers & Audio Chime --- */
+  function playChime() {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      [880, 1174.66, 1567.98].forEach((freq, i) => {
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.frequency.value = freq;
+        g.gain.setValueAtTime(0.16, ctx.currentTime + i * 0.15);
+        g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.15 + 0.34);
+        o.connect(g).connect(ctx.destination);
+        o.start(ctx.currentTime + i * 0.15);
+        o.stop(ctx.currentTime + i * 0.15 + 0.35);
+      });
+    } catch (_) {}
+  }
+
+  function fmtClock(sec) {
+    const s = Math.max(0, Math.round(sec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    return h > 0
+      ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`
+      : `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function startTimer(label, seconds) {
+    state.timers.push({
+      id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      label,
+      remaining: seconds,
+      total: seconds,
+      paused: false,
+      done: false,
+      last: Date.now(),
+    });
+    renderTimers();
+    toast(`Timer started: ${label}`);
+  }
+
+  function renderTimers() {
+    const strip = $("#timer-strip");
+    if (!state.timers.length) {
+      strip.hidden = true;
+      strip.innerHTML = "";
+      return;
+    }
+    strip.hidden = false;
+    strip.innerHTML = state.timers
+      .map(
+        (t) => `
+      <button type="button" class="timer-pill ${t.done ? "done" : ""}" data-tid="${esc(t.id)}" title="Click to control timer">
+        <svg class="icon" style="width:14px;height:14px"><use href="#i-clock" /></svg>
+        <span>${t.done ? "Done!" : fmtClock(t.remaining)}</span>
+      </button>`
+      )
+      .join("");
+  }
+
+  setInterval(() => {
+    if (!state.timers.length) return;
+    const now = Date.now();
+    let dirty = false;
+    for (const t of state.timers) {
+      if (t.paused || t.done) {
+        t.last = now;
+        continue;
+      }
+      const dt = (now - t.last) / 1000;
+      if (dt >= 0.95) {
+        t.remaining = Math.max(0, t.remaining - dt);
+        t.last = now;
+        dirty = true;
+        if (t.remaining <= 0 && !t.done) {
+          t.done = true;
+          playChime();
+          toast(`Timer done: ${t.label}`);
+        }
+      }
+    }
+    if (dirty) renderTimers();
+  }, 500);
+
+  function openTimerSheet(timer) {
+    openSheet(timer.label, `
+      <div style="text-align:center;padding:10px 0">
+        <div style="font-size:40px;font-weight:650;font-variant-numeric:tabular-nums;color:var(--accent)">${fmtClock(timer.remaining)}</div>
+        <p>${timer.done ? "Completed" : timer.paused ? "Paused" : "Running"}</p>
+      </div>
+      <div class="modal-btns" style="justify-content:center">
+        <button type="button" class="ghost-btn" id="tm-toggle">${timer.done ? "Restart" : timer.paused ? "Resume" : "Pause"}</button>
+        <button type="button" class="ghost-btn" id="tm-plus">+1 min</button>
+        <button type="button" class="ghost-btn danger-text" id="tm-stop">Dismiss</button>
+      </div>
+    `, (root) => {
+      root.querySelector("#tm-toggle").addEventListener("click", () => {
+        if (timer.done) {
+          timer.remaining = timer.total;
+          timer.done = false;
+          timer.paused = false;
+        } else {
+          timer.paused = !timer.paused;
+        }
+        timer.last = Date.now();
+        closeSheet();
+        renderTimers();
+      });
+      root.querySelector("#tm-plus").addEventListener("click", () => {
+        timer.remaining += 60;
+        timer.done = false;
+        closeSheet();
+        renderTimers();
+      });
+      root.querySelector("#tm-stop").addEventListener("click", () => {
+        state.timers = state.timers.filter((x) => x.id !== timer.id);
+        closeSheet();
+        renderTimers();
+      });
+    });
+  }
+
+  /* --- Data Loading --- */
+  function activeProjects() {
+    return state.projects.filter((p) => !p.archived);
+  }
+
+  async function loadAll() {
+    const [briefing, projects, templates, experiments, tasks, protocols] = await Promise.all([
+      api("/api/briefing"),
+      api(`/api/projects?include_archived=${state.showArchived}`),
+      api("/api/templates"),
+      api("/api/experiments"),
+      api(`/api/tasks?scope=${state.taskScope}`),
+      api("/api/protocols"),
+    ]);
+    state.briefing = briefing;
+    state.projects = projects;
+    state.templates = templates;
+    state.experiments = experiments;
+    state.tasks = tasks;
+    state.protocols = protocols;
+
+    await loadLcm();
+    if (state.subProtocol) {
+      await loadProtocolDetail(state.subProtocol.slug, false);
+    }
+    renderChrome();
+    renderCanvas();
+  }
+
+  async function loadLcm() {
+    const qs = new URLSearchParams();
+    if (state.lcmProject) qs.set("project_slug", state.lcmProject);
+    if (state.lcmFilter) qs.set("status_filter", state.lcmFilter);
+    if (state.view === "lcm" && state.query) qs.set("search", state.query);
+    state.lcm = await api(`/api/lcm?${qs.toString()}`);
+  }
+
+  async function loadProtocolDetail(slug, switchView = true) {
+    const [prot, runs] = await Promise.all([
+      api(`/api/protocols/${encodeURIComponent(slug)}`),
+      api(`/api/runs?protocol_slug=${encodeURIComponent(slug)}`),
+    ]);
+    state.subProtocol = prot;
+    state.protocolRuns = runs;
+    state.currentRun = runs.find((r) => r.status === "active") || null;
+    state.previewCalc = {
+      samples: state.currentRun ? state.currentRun.sample_count : 8,
+      overage: state.currentRun ? state.currentRun.overage_pct : prot.default_overage_pct || 10,
+    };
+    state.previewSteps = new Set(
+      state.currentRun ? state.currentRun.checked_steps : prot.steps.filter((s) => s.default_checked).map((s) => s.id)
+    );
+    if (switchView) {
+      state.view = "protocols";
+      renderChrome();
+      renderCanvas();
+    }
+  }
+
+  /* --- Navigation & Chrome --- */
+  function navigate(view, opts = {}) {
+    state.view = view;
+    state.subProject = opts.subProject || null;
+    if (view !== "protocols" || !opts.keepProtocol) {
+      state.subProtocol = opts.subProtocol || null;
+    }
+    if (opts.lcmProject !== undefined) state.lcmProject = opts.lcmProject;
+    if (opts.lcmFilter !== undefined) state.lcmFilter = opts.lcmFilter;
+    $("#shell").classList.remove("drawer-open");
+    loadLcm().then(() => {
+      renderChrome();
+      renderCanvas();
+      $("#body-scroll").scrollTop = 0;
+    });
+  }
+
+  function renderChrome() {
+    const b = state.briefing;
+    if (!b) return;
+
+    // Sidebar badges
+    const openToday = b.today_tasks.filter((t) => t.status !== "done" && t.status !== "skipped").length;
+    const queuedLcm = (b.lcm_counts.queued || 0) + (b.lcm_counts.redo || 0);
+    const hasBlockers = b.blockers.length > 0;
+
+    $("#cnt-today").textContent = openToday || "";
+    $("#cnt-today").className = `nav-cnt ${openToday ? "accent" : ""}`;
+    $("#cnt-experiments").textContent = state.experiments.length || "";
+    $("#cnt-projects").textContent = hasBlockers ? `${b.blockers.length} !` : activeProjects().length || "";
+    $("#cnt-projects").className = `nav-cnt ${hasBlockers ? "warn" : ""}`;
+    $("#cnt-lcm").textContent = queuedLcm || (b.lcm_counts.need || "");
+    $("#cnt-lcm").className = `nav-cnt ${queuedLcm ? "accent" : ""}`;
+    $("#cnt-protocols").textContent = b.active_runs.length ? "●" : "";
+    $("#cnt-protocols").className = `nav-cnt ${b.active_runs.length ? "accent" : ""}`;
+
+    // Sidebar active state
+    $$(".nav-btn[data-nav]").forEach((btn) => {
+      const active = btn.dataset.nav === state.view && !state.subProject;
+      btn.setAttribute("aria-current", active ? "true" : "false");
+    });
+    $$(".mob-tab").forEach((btn) => btn.classList.toggle("active", btn.dataset.nav === state.view));
+
+    // Sidebar workspaces (projects) quick list
+    $("#sidebar-projects").innerHTML = activeProjects()
+      .map(
+        (p) => `
+      <button class="nav-btn" data-open-proj="${esc(p.slug)}" aria-current="${state.view === "projects" && state.subProject === p.slug ? "true" : "false"}">
+        <svg class="icon"><use href="#i-folder" /></svg>
+        <span class="truncate">${esc(p.name)}</span>
+        ${p.blocker ? `<span class="nav-cnt warn">!</span>` : ""}
+      </button>`
+      )
+      .join("");
+
+    // Top bar breadcrumb & primary contextual button
+    const crumb = $("#bar-crumb");
+    const pBtn = $("#bar-primary-btn");
+    if (state.view === "today") {
+      crumb.innerHTML = `<strong>Today</strong>`;
+      pBtn.innerHTML = `<svg class="icon"><use href="#i-plus" /></svg><span>New Task</span>`;
+    } else if (state.view === "experiments") {
+      crumb.innerHTML = `<strong>Experiments</strong>`;
+      pBtn.innerHTML = `<svg class="icon"><use href="#i-plus" /></svg><span>New Experiment</span>`;
+    } else if (state.view === "projects") {
+      if (state.subProject) {
+        const p = state.projects.find((x) => x.slug === state.subProject);
+        crumb.innerHTML = `<button class="crumb-back" id="btn-back-projs"><svg class="icon"><use href="#i-back" /></svg><span>Projects</span></button><strong>${esc(p?.name || state.subProject)}</strong>`;
+        pBtn.innerHTML = `<svg class="icon"><use href="#i-edit" /></svg><span>Edit Progress</span>`;
+      } else {
+        crumb.innerHTML = `<strong>Projects</strong>`;
+        pBtn.innerHTML = `<svg class="icon"><use href="#i-sync" /></svg><span>Sync Workspace</span>`;
+      }
+    } else if (state.view === "lcm") {
+      crumb.innerHTML = `<strong>LCM Dissection</strong>`;
+      pBtn.innerHTML = `<svg class="icon"><use href="#i-plus" /></svg><span>Add Block</span>`;
+    } else if (state.view === "protocols") {
+      if (state.subProtocol) {
+        crumb.innerHTML = `<button class="crumb-back" id="btn-back-sops"><svg class="icon"><use href="#i-back" /></svg><span>Protocols</span></button><strong>${esc(state.subProtocol.title)}</strong>`;
+        pBtn.innerHTML = state.currentRun
+          ? `<span>Complete Run</span>`
+          : `<span>Start Bench Run</span>`;
+      } else {
+        crumb.innerHTML = `<strong>Protocols</strong>`;
+        pBtn.innerHTML = `<svg class="icon"><use href="#i-plus" /></svg><span>New Protocol</span>`;
+      }
+    }
+
+    const backP = $("#btn-back-projs");
+    if (backP) backP.addEventListener("click", () => navigate("projects"));
+    const backS = $("#btn-back-sops");
+    if (backS) backS.addEventListener("click", () => navigate("protocols"));
+  }
+
+  /* =========================================================
+     RENDER MAIN CANVAS
+     ========================================================= */
+  function renderCanvas() {
+    const canvas = $("#canvas");
+    if (!state.briefing) return;
+    if (state.view === "today") renderToday(canvas);
+    else if (state.view === "experiments") renderExperiments(canvas);
+    else if (state.view === "projects") {
+      if (state.subProject) renderProjectDetail(canvas, state.subProject);
+      else renderProjectsOverview(canvas);
+    } else if (state.view === "lcm") renderLcm(canvas);
+    else if (state.view === "protocols") {
+      if (state.subProtocol) renderProtocolRunner(canvas);
+      else renderProtocolsGallery(canvas);
+    }
+  }
+
+  /* --- 1. TODAY VIEW --- */
+  function renderToday(canvas) {
+    const b = state.briefing;
+    const q = state.query.toLowerCase();
+    const filteredTasks = state.tasks.filter((t) =>
+      !q || `${t.title} ${t.project_slug || ""} ${t.experiment_title || ""}`.toLowerCase().includes(q)
+    );
+    const queuedCount = (b.lcm_counts.queued || 0) + (b.lcm_counts.redo || 0);
+    const needCount = b.lcm_counts.need || 0;
+
+    canvas.innerHTML = `
+      <div class="page-hdr">
+        <div>
+          <h1>Today</h1>
+          <p>${esc(niceDate(b.date))}${b.rolled_over_count ? ` · ${b.rolled_over_count} carried over` : ""}</p>
+        </div>
+      </div>
+
+      <div class="srv-grid">
+        <button type="button" class="srv-card" id="card-add-task">
+          <svg class="art"><use href="#art-task" /></svg>
+          <div>
+            <strong>Add bench task</strong>
+            <small>${b.today_tasks.length ? `${b.today_tasks.filter((t) => t.status !== "done").length} open today` : "Nothing scheduled yet"}</small>
+          </div>
+          <svg class="icon chev"><use href="#i-chevron" /></svg>
+        </button>
+
+        <button type="button" class="srv-card" id="card-open-lcm">
+          <svg class="art"><use href="#art-scope" /></svg>
+          <div>
+            <strong>LCM scope queue</strong>
+            <small>${queuedCount ? `${queuedCount} queued next` : `${needCount} to dissect · ${b.lcm_counts.have || 0} captured`}</small>
+          </div>
+          <svg class="icon chev"><use href="#i-chevron" /></svg>
+        </button>
+
+        <button type="button" class="srv-card" id="card-stamp-exp">
+          <svg class="art"><use href="#art-exp" /></svg>
+          <div>
+            <strong>Schedule experiment</strong>
+            <small>${state.experiments.length ? `${state.experiments.length} multi-day active` : "Stamp multi-day workflow"}</small>
+          </div>
+          <svg class="icon chev"><use href="#i-chevron" /></svg>
+        </button>
+      </div>
+
+      ${
+        b.active_runs.length
+          ? `<div>
+              <div class="section-hdr">
+                <h2>Active bench runs</h2>
+                <span class="section-cnt">${b.active_runs.length}</span>
+              </div>
+              <div class="list-rows" style="margin-top:6px">
+                ${b.active_runs
+                  .map(
+                    (r) => `
+                  <div class="list-row">
+                    <span class="live-dot"></span>
+                    <div class="row-main">
+                      <div class="row-title">${esc(r.protocol_title)}</div>
+                      <div class="row-sub">Run #${r.id} · N=${r.sample_count} samples · ${r.checked_steps.length} steps completed</div>
+                    </div>
+                    <button type="button" class="ghost-btn" data-resume-sop="${esc(r.protocol_slug)}">Resume</button>
+                  </div>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          : ""
+      }
+
+      ${
+        b.blockers.length
+          ? `<div>
+              <div class="section-hdr">
+                <h2>Blocked projects</h2>
+                <span class="section-cnt">${b.blockers.length}</span>
+              </div>
+              <div class="list-rows" style="margin-top:6px">
+                ${b.blockers
+                  .map(
+                    (blk) => `
+                  <div class="list-row" style="cursor:pointer" data-jump-proj="${esc(blk.slug)}">
+                    <span class="chip rose">Blocked</span>
+                    <div class="row-main">
+                      <div class="row-title">${esc(blk.name)}</div>
+                      <div class="row-sub">${esc(blk.blocker)}</div>
+                    </div>
+                    <svg class="icon" style="color:var(--mute)"><use href="#i-chevron" /></svg>
+                  </div>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          : ""
+      }
+
+      <div>
+        <div class="section-hdr">
+          <h2>Schedule</h2>
+          <span class="section-cnt">${filteredTasks.length}</span>
+          <div class="spacer"></div>
+          <div class="seg-group">
+            ${[
+              ["today", "Today"],
+              ["week", "7 Days"],
+              ["all", "All"],
+            ]
+              .map(
+                ([k, lbl]) =>
+                  `<button type="button" class="seg-btn ${state.taskScope === k ? "active" : ""}" data-scope="${k}">${lbl}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+
+        ${
+          !filteredTasks.length
+            ? `<div class="empty">
+                <strong>Clear bench schedule</strong>
+                Add a task or schedule a multi-day experiment when you are ready.
+              </div>`
+            : `<div class="list-rows" style="margin-top:6px">
+                ${filteredTasks.map((t) => renderTaskRow(t, b.date)).join("")}
+              </div>`
+        }
+      </div>
+    `;
+
+    canvas.querySelector("#card-add-task").addEventListener("click", () => openTaskSheet());
+    canvas.querySelector("#card-open-lcm").addEventListener("click", () =>
+      navigate("lcm", { lcmFilter: queuedCount ? "queue_only" : "" })
+    );
+    canvas.querySelector("#card-stamp-exp").addEventListener("click", () => openStampSheet());
+
+    canvas.querySelectorAll("[data-scope]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        state.taskScope = btn.dataset.scope;
+        state.tasks = await api(`/api/tasks?scope=${state.taskScope}`);
+        renderCanvas();
+      })
+    );
+
+    canvas.querySelectorAll("[data-resume-sop]").forEach((btn) =>
+      btn.addEventListener("click", () => loadProtocolDetail(btn.dataset.resumeSop, true))
+    );
+    canvas.querySelectorAll("[data-jump-proj]").forEach((row) =>
+      row.addEventListener("click", () => navigate("projects", { subProject: row.dataset.jumpProj }))
+    );
+
+    bindTaskRows(canvas);
+  }
+
+  function renderTaskRow(t, todayDate) {
+    const subParts = [];
+    if (state.taskScope !== "today" && !t.rolled_over) subParts.push(niceDate(t.scheduled_date));
+    if (t.start_time) subParts.push(`${t.start_time} (${t.duration_min}m)`);
+    else subParts.push(`${t.duration_min}m`);
+    if (t.project_slug) subParts.push(t.project_slug.replace(/_/g, " "));
+    if (t.experiment_title) subParts.push(t.experiment_title);
+    if (t.rolled_over) subParts.push(`Carried over from ${t.scheduled_date}`);
+
+    return `
+      <div class="list-row ${t.status === "done" ? "done" : ""}" data-tid="${t.id}">
+        <input type="checkbox" class="row-check" data-tact="toggle" ${t.status === "done" ? "checked" : ""} />
+        <div class="row-main">
+          <div class="row-title">${esc(t.title)}</div>
+          <div class="row-sub">${esc(subParts.join("  ·  "))}</div>
+        </div>
+        ${t.rolled_over ? `<span class="chip amber">Carried over</span>` : ""}
+        <div class="row-actions">
+          ${t.protocol_slug ? `<button type="button" class="ghost-btn" data-tact="sop" data-sop="${esc(t.protocol_slug)}">Open SOP</button>` : ""}
+          <button type="button" class="mini-btn" data-tact="edit" title="Edit task"><svg class="icon"><use href="#i-edit" /></svg></button>
+          <button type="button" class="mini-btn" data-tact="del" title="Delete"><svg class="icon"><use href="#i-trash" /></svg></button>
+        </div>
+      </div>`;
+  }
+
+  function bindTaskRows(root) {
+    root.querySelectorAll("[data-tid]").forEach((row) => {
+      row.addEventListener("click", async (e) => {
+        const actEl = e.target.closest("[data-tact]");
+        if (!actEl) return;
+        const tid = Number(row.dataset.tid);
+        const task = state.tasks.find((x) => x.id === tid);
+        if (!task) return;
+        const act = actEl.dataset.tact;
+        if (act === "toggle") {
+          await api(`/api/tasks/${tid}`, {
+            method: "PATCH",
+            body: { status: actEl.checked ? "done" : "planned" },
+          });
+          await loadAll();
+        } else if (act === "sop") {
+          const slug = actEl.dataset.sop;
+          await loadProtocolDetail(slug, true);
+          if (!state.currentRun) {
+            state.currentRun = await api("/api/runs", {
+              method: "POST",
+              body: {
+                protocol_slug: slug,
+                task_id: task.id,
+                experiment_id: task.experiment_id,
+                project_slug: task.project_slug,
+                batch_id: task.experiment_batch || "",
+              },
+            });
+            await loadAll();
+          }
+        } else if (act === "edit") {
+          openTaskSheet(task);
+        } else if (act === "del") {
+          await api(`/api/tasks/${tid}`, { method: "DELETE" });
+          toast("Task removed");
+          await loadAll();
+        }
+      });
+    });
+  }
+
+  /* --- 2. EXPERIMENTS VIEW --- */
+  function renderExperiments(canvas) {
+    const q = state.query.toLowerCase();
+    const exps = state.experiments.filter(
+      (e) => !q || `${e.title} ${e.project_slug || ""} ${e.batch_id || ""}`.toLowerCase().includes(q)
+    );
+    const tok = state.icsToken ? `?token=${encodeURIComponent(state.icsToken)}` : "";
+
+    canvas.innerHTML = `
+      <div class="page-hdr">
+        <div>
+          <h1>Experiments</h1>
+          <p>Multi-day workflows stamped onto your schedule</p>
+        </div>
+        <button type="button" class="ghost-btn" id="btn-tpl-sheet">Workflow Templates (${state.templates.length})</button>
+      </div>
+
+      ${
+        !exps.length
+          ? `<div class="empty">
+              <strong>No active multi-day experiments</strong>
+              Click "New Experiment" in the top bar to schedule a multi-day workflow.
+            </div>`
+          : `<div style="display:flex;flex-direction:column;gap:14px">
+              ${exps
+                .map((e) => {
+                  const done = e.tasks.filter((t) => t.status === "done").length;
+                  return `
+                  <div class="proj-card" style="cursor:default" data-eid="${e.id}">
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                      <div style="flex:1;min-width:200px">
+                        <strong style="font-size:16px">${esc(e.title)}</strong>
+                        <div class="row-sub">
+                          ${e.project_slug ? `${esc(e.project_slug.replace(/_/g, " "))}  ·  ` : ""}
+                          ${e.batch_id ? `Batch ${esc(e.batch_id)}  ·  ` : ""}
+                          ${done} of ${e.tasks.length} steps complete
+                        </div>
+                      </div>
+                      <button type="button" class="ghost-btn" data-eact="back" title="Shift open steps -1 day">−1 day</button>
+                      <button type="button" class="ghost-btn" data-eact="fwd" title="Shift open steps +1 day">+1 day</button>
+                      <a class="ghost-btn" href="/api/experiments/${e.id}/calendar.ics${tok}" download style="text-decoration:none">.ics</a>
+                      <button type="button" class="mini-btn" data-eact="del" title="Delete experiment"><svg class="icon"><use href="#i-trash" /></svg></button>
+                    </div>
+                    <div class="list-rows" style="border-top:1px solid var(--line);padding-top:8px">
+                      ${e.tasks
+                        .map(
+                          (t) => `
+                        <div class="list-row ${t.status === "done" ? "done" : ""}" data-etask="${t.id}">
+                          <input type="checkbox" class="row-check" ${t.status === "done" ? "checked" : ""} />
+                          <div class="row-main">
+                            <div class="row-title">${esc(t.title)}</div>
+                            <div class="row-sub">${esc(niceDate(t.scheduled_date))}${t.start_time ? ` · ${esc(t.start_time)}` : ""} · ${t.duration_min}m</div>
+                          </div>
+                        </div>`
+                        )
+                        .join("")}
+                    </div>
+                  </div>`;
+                })
+                .join("")}
+            </div>`
+      }
+    `;
+
+    canvas.querySelector("#btn-tpl-sheet").addEventListener("click", openTemplatesSheet);
+
+    canvas.querySelectorAll("[data-eid]").forEach((card) => {
+      const eid = Number(card.dataset.eid);
+      card.addEventListener("click", async (e) => {
+        const ebtn = e.target.closest("[data-eact]");
+        if (ebtn) {
+          const act = ebtn.dataset.eact;
+          if (act === "back" || act === "fwd") {
+            await api(`/api/experiments/${eid}/shift`, {
+              method: "POST",
+              body: { delta_days: act === "fwd" ? 1 : -1 },
+            });
+            toast(`Shifted open steps ${act === "fwd" ? "+1" : "−1"} day`);
+            await loadAll();
+          } else if (act === "del") {
+            openConfirmSheet("Delete experiment?", "This removes the experiment and its scheduled steps.", async () => {
+              await api(`/api/experiments/${eid}`, { method: "DELETE" });
+              await loadAll();
+            });
+          }
+          return;
+        }
+        const chk = e.target.closest(".row-check");
+        if (chk) {
+          const tid = Number(chk.closest("[data-etask]").dataset.etask);
+          await api(`/api/tasks/${tid}`, {
+            method: "PATCH",
+            body: { status: chk.checked ? "done" : "planned" },
+          });
+          await loadAll();
+        }
+      });
+    });
+  }
+
+  /* --- 3. PROJECTS OVERVIEW & DRILL-DOWN DETAIL --- */
+  function renderProjectsOverview(canvas) {
+    const q = state.query.toLowerCase();
+    const list = state.projects.filter(
+      (p) => !q || `${p.name} ${p.slug} ${p.milestone} ${p.readme_summary}`.toLowerCase().includes(q)
+    );
+
+    canvas.innerHTML = `
+      <div class="page-hdr">
+        <div>
+          <h1>Projects</h1>
+          <p>${activeProjects().length} active workspaces${state.user?.projects_dir ? ` in <code>${esc(state.user.projects_dir)}</code>` : ""}</p>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button type="button" class="ghost-btn" id="btn-toggle-arch">${state.showArchived ? "Hide archived" : "Show archived"}</button>
+          <button type="button" class="ghost-btn" id="btn-add-proj">+ Custom</button>
+        </div>
+      </div>
+
+      <div class="proj-grid">
+        ${list
+          .map((p) => {
+            const f = p.funnel;
+            const latest = p.changelog?.[0];
+            const subtitle =
+              p.milestone ||
+              p.next_action ||
+              (latest ? `${latest.date ? `${latest.date} · ` : ""}${latest.title}` : p.readme_summary || "Click to view details");
+            return `
+            <article class="proj-card" data-pcard="${esc(p.slug)}">
+              <div class="proj-card-top">
+                <svg class="art"><use href="#art-folder" /></svg>
+                <div style="min-width:0;flex:1">
+                  <strong style="font-size:15.5px;display:block" class="truncate">${esc(p.name)}</strong>
+                  <div class="row-sub">${esc(subtitle)}</div>
+                </div>
+                ${p.blocker ? `<span class="chip rose">Blocked</span>` : p.archived ? `<span class="chip">Archived</span>` : ""}
+              </div>
+              <div class="proj-metrics">
+                <span><strong>${f.cases}</strong> cases</span>
+                <span><strong>${f.dissected}</strong> dissected</span>
+                <span><strong>${f.sequenced}</strong> seq</span>
+                ${f.analyzed ? `<span><strong>${f.analyzed}</strong> analyzed</span>` : ""}
+                ${f.need_targets ? `<span class="chip amber" style="margin-left:auto">${f.need_targets} LCM todo</span>` : ""}
+              </div>
+            </article>`;
+          })
+          .join("")}
+      </div>
+    `;
+
+    canvas.querySelector("#btn-toggle-arch").addEventListener("click", async () => {
+      state.showArchived = !state.showArchived;
+      await loadAll();
+    });
+    canvas.querySelector("#btn-add-proj").addEventListener("click", openNewProjectSheet);
+    canvas.querySelectorAll("[data-pcard]").forEach((el) =>
+      el.addEventListener("click", () => navigate("projects", { subProject: el.dataset.pcard }))
+    );
+  }
+
+  function renderProjectDetail(canvas, slug) {
+    const p = state.projects.find((x) => x.slug === slug);
+    if (!p) {
+      navigate("projects");
+      return;
+    }
+    const f = p.funnel;
+
+    canvas.innerHTML = `
+      <div class="page-hdr">
+        <div>
+          <h1>${esc(p.name)}</h1>
+          <p><code>${esc(p.slug)}</code> · Compartments: ${p.compartments.map((c) => `<code>${esc(c)}</code>`).join(" ")}</p>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="ghost-btn" id="pd-open-lcm">Open LCM Matrix (${f.need_targets} todo)</button>
+          <button type="button" class="ghost-btn" id="pd-arch">${p.archived ? "Restore" : "Archive"}</button>
+        </div>
+      </div>
+
+      ${p.blocker ? `<div class="list-row" style="background:var(--error-tint);margin:0"><span class="chip rose">Blocker</span><div class="row-main"><div class="row-title">${esc(p.blocker)}</div></div></div>` : ""}
+
+      <div class="funnel-boxes">
+        <div class="funnel-box"><strong>${f.cases}</strong><span>Cases / Blocks</span></div>
+        <div class="funnel-box"><strong>${f.dissected}</strong><span>Dissected</span></div>
+        <div class="funnel-box"><strong>${f.qc_passed}</strong><span>Extracted / QC</span></div>
+        <div class="funnel-box"><strong>${f.sequenced}</strong><span>Sequenced</span></div>
+        <div class="funnel-box"><strong>${f.analyzed}</strong><span>Analyzed</span></div>
+      </div>
+
+      <div class="list-rows">
+        <div class="list-row">
+          <div class="row-main">
+            <div class="row-sub">Current milestone</div>
+            <div class="row-title">${p.milestone ? esc(p.milestone) : "Not set — click Edit Progress in the top right"}</div>
+          </div>
+        </div>
+        <div class="list-row">
+          <div class="row-main">
+            <div class="row-sub">Next action</div>
+            <div class="row-title">${p.next_action ? esc(p.next_action) : "Not set"}</div>
+          </div>
+        </div>
+        ${
+          p.readme_summary
+            ? `<div class="list-row">
+                <div class="row-main">
+                  <div class="row-sub">README overview</div>
+                  <div style="font-size:13.5px;color:var(--text);margin-top:2px">${esc(p.readme_summary)}</div>
+                </div>
+              </div>`
+            : ""
+        }
+      </div>
+
+      ${
+        p.changelog?.length
+          ? `<div>
+              <div class="section-hdr">
+                <h2>Recent CHANGELOG.md activity</h2>
+                <span class="section-cnt">${p.changelog.length}</span>
+              </div>
+              <div class="list-rows" style="margin-top:6px">
+                ${p.changelog
+                  .map(
+                    (c) => `
+                  <div class="list-row" style="align-items:flex-start">
+                    <div class="row-main">
+                      <div class="row-title">${c.date ? `${esc(c.date)} — ` : ""}${esc(c.title)}</div>
+                      ${(c.bullets || []).map((b) => `<div style="font-size:13px;color:var(--mute);margin-top:3px">• ${esc(b)}</div>`).join("")}
+                    </div>
+                  </div>`
+                  )
+                  .join("")}
+              </div>
+            </div>`
+          : ""
+      }
+    `;
+
+    canvas.querySelector("#pd-open-lcm").addEventListener("click", () =>
+      navigate("lcm", { lcmProject: p.slug, lcmFilter: "" })
+    );
+    canvas.querySelector("#pd-arch").addEventListener("click", async () => {
+      await api(`/api/projects/${encodeURIComponent(p.slug)}`, {
+        method: "PATCH",
+        body: { archived: !p.archived },
+      });
+      toast(p.archived ? "Project restored" : "Project archived");
+      await loadAll();
+    });
+  }
+
+  /* --- 4. LCM DISSECTION MATRIX --- */
+  function renderLcm(canvas) {
+    const { compartments, blocks, summary } = state.lcm;
+    const qs = new URLSearchParams();
+    if (state.lcmProject) qs.set("project_slug", state.lcmProject);
+    if (state.lcmFilter) qs.set("status_filter", state.lcmFilter);
+    if (state.query) qs.set("search", state.query);
+    if (state.icsToken) qs.set("token", state.icsToken);
+
+    const projOpts =
+      `<option value="">All projects</option>` +
+      activeProjects()
+        .map((p) => `<option value="${esc(p.slug)}" ${state.lcmProject === p.slug ? "selected" : ""}>${esc(p.name)}</option>`)
+        .join("");
+
+    canvas.innerHTML = `
+      <div class="page-hdr">
+        <div>
+          <h1>LCM Dissection</h1>
+          <p>${summary.blocks || 0} blocks · ${(summary.queued || 0) + (summary.redo || 0)} queued · ${summary.need || 0} needed · ${(summary.dissected || 0) + (summary.qc_passed || 0) + (summary.sequenced || 0)} captured</p>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button type="button" class="ghost-btn" id="btn-csv-in">Import CSV</button>
+          <a class="ghost-btn" href="/api/lcm/export.csv?${qs.toString()}" download style="text-decoration:none">Export CSV</a>
+        </div>
+      </div>
+
+      <div class="toolbar-row">
+        <select class="text-in" id="sel-lcm-proj">${projOpts}</select>
+        <div class="seg-group">
+          ${[
+            ["", "All"],
+            ["action_needed", "Need"],
+            ["queue_only", "Queued"],
+            ["have", "Captured"],
+            ["hold", "On hold"],
+          ]
+            .map(
+              ([k, lbl]) =>
+                `<button type="button" class="seg-btn ${state.lcmFilter === k ? "active" : ""}" data-lf="${k}">${lbl}</button>`
+            )
+            .join("")}
+        </div>
+        <div class="spacer"></div>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--mute);cursor:pointer" title="Cycle cell status on single tap">
+          <input type="checkbox" id="chk-quick" ${state.lcmQuickTap ? "checked" : ""} />
+          <span>1-tap cycle</span>
+        </label>
+      </div>
+
+      ${
+        !blocks.length
+          ? `<div class="empty">
+              <strong>No blocks in this view</strong>
+              Click "Add Block" in the top right or "Import CSV" to populate blocks and compartments.
+            </div>`
+          : `<div class="table-card">
+              <table class="lcm-table">
+                <thead>
+                  <tr>
+                    <th>Block / Case</th>
+                    ${compartments.map((c) => `<th>${esc(c)}</th>`).join("")}
+                    <th style="width:46px"></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${blocks
+                    .map((b) => {
+                      const sub = [
+                        !state.lcmProject ? b.project_slug.replace(/_/g, " ") : "",
+                        b.subgroup,
+                        b.slide_id ? `Slide ${b.slide_id}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+
+                      const cells = compartments
+                        .map((comp) => {
+                          const t = b.targets[comp];
+                          if (!t) {
+                            return `<td><button type="button" class="cell-btn empty" data-bref="${b.id}" data-comp="${esc(comp)}" title="Add ${esc(comp)}">+</button></td>`;
+                          }
+                          const m = STATUS_META[t.status] || { label: t.status, cls: "st-need" };
+                          const note = t.cap_tube_id || t.batch_id || (t.rin != null ? `RIN ${t.rin}` : "") || t.library_id || "";
+                          return `<td>
+                            <button type="button" class="cell-btn ${m.cls}" data-bref="${b.id}" data-comp="${esc(comp)}">
+                              <span>${esc(m.label)}</span>
+                              ${note ? `<span class="cell-sub">${esc(note)}</span>` : ""}
+                            </button>
+                          </td>`;
+                        })
+                        .join("");
+
+                      return `<tr data-bref="${b.id}">
+                        <td>
+                          <button type="button" class="block-edit-link" data-edit-block="${b.id}" style="padding:2px 4px;margin-left:-4px;border-radius:6px;font-weight:600;color:var(--fg)">
+                            ${esc(b.block_id)}
+                          </button>
+                          ${sub ? `<div class="row-sub">${esc(sub)}</div>` : ""}
+                        </td>
+                        ${cells}
+                        <td><button type="button" class="mini-btn" data-add-roi="${b.id}" title="Add custom ROI">+</button></td>
+                      </tr>`;
+                    })
+                    .join("")}
+                </tbody>
+              </table>
+            </div>`
+      }
+    `;
+
+    canvas.querySelector("#sel-lcm-proj").addEventListener("change", async (e) => {
+      state.lcmProject = e.target.value;
+      await loadLcm();
+      renderCanvas();
+    });
+    canvas.querySelectorAll("[data-lf]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        state.lcmFilter = btn.dataset.lf;
+        await loadLcm();
+        renderCanvas();
+      })
+    );
+    canvas.querySelector("#chk-quick").addEventListener("change", (e) => {
+      state.lcmQuickTap = e.target.checked;
+    });
+    canvas.querySelector("#btn-csv-in").addEventListener("click", openCsvImportSheet);
+
+    canvas.querySelectorAll(".cell-btn").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const block = state.lcm.blocks.find((x) => x.id === Number(btn.dataset.bref));
+        if (!block) return;
+        const comp = btn.dataset.comp;
+        const existing = block.targets[comp];
+        if (state.lcmQuickTap) {
+          const idx = existing ? QUICK_CYCLE.indexOf(existing.status) : -1;
+          const next = QUICK_CYCLE[(idx + 1) % QUICK_CYCLE.length];
+          await api("/api/lcm/targets", {
+            method: "PUT",
+            body: { project_slug: block.project_slug, block_id: block.block_id, compartment: comp, status: next },
+          });
+          await loadAll();
+        } else {
+          openLcmTargetSheet(block, comp, existing);
+        }
+      })
+    );
+
+    canvas.querySelectorAll("[data-edit-block]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const block = state.lcm.blocks.find((x) => x.id === Number(btn.dataset.editBlock));
+        if (block) openBlockSheet(block);
+      })
+    );
+
+    canvas.querySelectorAll("[data-add-roi]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const block = state.lcm.blocks.find((x) => x.id === Number(btn.dataset.addRoi));
+        if (!block) return;
+        openSheet(`Add ROI to ${block.block_id}`, `
+          <form id="f-roi" class="modal-body">
+            <label class="field">Compartment / ROI Name
+              <input type="text" id="roi-name" placeholder="e.g. BASAL, MARGIN, SEROMUCOUS" required autofocus />
+            </label>
+            <div class="modal-btns">
+              <button type="submit" class="primary-btn">Continue</button>
+            </div>
+          </form>
+        `, (root) => {
+          root.querySelector("#f-roi").addEventListener("submit", (e) => {
+            e.preventDefault();
+            const comp = root.querySelector("#roi-name").value.trim().toUpperCase();
+            closeSheet();
+            if (comp) openLcmTargetSheet(block, comp, null);
+          });
+        });
+      })
+    );
+  }
+
+  /* --- 5. PROTOCOLS GALLERY & FOCUSED RUNNER --- */
+  function renderProtocolsGallery(canvas) {
+    const q = state.query.toLowerCase();
+    const list = state.protocols.filter(
+      (p) => !q || `${p.title} ${p.category} ${(p.tags || []).join(" ")}`.toLowerCase().includes(q)
+    );
+
+    canvas.innerHTML = `
+      <div class="page-hdr">
+        <div>
+          <h1>Protocols</h1>
+          <p>Plain Markdown SOPs in <code>protocols/*.md</code> with live timers and master-mix scaling</p>
+        </div>
+      </div>
+
+      ${
+        !list.length
+          ? `<div class="empty"><strong>No matching protocols</strong>Create a Markdown SOP with the button in the top bar.</div>`
+          : `<div class="list-rows">
+              ${list
+                .map(
+                  (p) => `
+                <div class="list-row" style="cursor:pointer" data-open-sop="${esc(p.slug)}">
+                  <svg class="icon" style="width:22px;height:22px;color:var(--accent)"><use href="#i-book" /></svg>
+                  <div class="row-main">
+                    <div class="row-title">${esc(p.title)}</div>
+                    <div class="row-sub">${esc(p.category)}  ·  v${esc(p.version)}  ·  ${p.step_count} steps${p.calculator_count ? `  ·  ${p.calculator_count} master mix` : ""}</div>
+                  </div>
+                  <svg class="icon" style="color:var(--mute)"><use href="#i-chevron" /></svg>
+                </div>`
+                )
+                .join("")}
+            </div>`
+      }
+    `;
+
+    canvas.querySelectorAll("[data-open-sop]").forEach((row) =>
+      row.addEventListener("click", () => loadProtocolDetail(row.dataset.openSop, true))
+    );
+  }
+
+  function renderProtocolRunner(canvas) {
+    const p = state.subProtocol;
+    if (!p) return;
+    const run = state.currentRun;
+    const n = run ? run.sample_count : state.previewCalc.samples;
+    const ov = run ? run.overage_pct : state.previewCalc.overage;
+    const mult = n * (1 + ov / 100);
+    const checked = run ? new Set(run.checked_steps) : state.previewSteps;
+    const pastRuns = state.protocolRuns.filter((r) => r.status === "completed");
+
+    const blocksHtml = p.blocks
+      .map((blk) => {
+        if (blk.type === "heading") {
+          if (blk.level === 1 && blk.text === p.title) return "";
+          return `<div class="section-hdr" style="margin-top:10px"><h2>${esc(blk.text)}</h2></div>`;
+        }
+        if (blk.type === "callout") {
+          return `<p style="padding:10px 13px;background:var(--field);border-radius:10px;color:var(--text)">${esc(blk.text)}</p>`;
+        }
+        if (blk.type === "paragraph") {
+          return `<p style="color:var(--text);font-size:13.5px">${esc(blk.text)}</p>`;
+        }
+        if (blk.type === "list") {
+          return `<ul style="margin:4px 0 4px 18px;padding:0;color:var(--text);font-size:13.5px">${blk.items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+        }
+        if (blk.type === "table") {
+          return `<div class="sop-calc-card"><table class="clean-table">
+            <thead><tr>${blk.headers.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead>
+            <tbody>${blk.rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody>
+          </table></div>`;
+        }
+        if (blk.type === "calculator") {
+          const c = blk.calculator;
+          let s1 = 0;
+          let sTot = 0;
+          const rows = c.reagents
+            .map((r) => {
+              const tot = r.per_1x != null ? r.per_1x * mult : null;
+              if (r.per_1x != null) {
+                s1 += r.per_1x;
+                sTot += tot;
+              }
+              return `<tr>
+                <td style="font-weight:550">${esc(r.reagent)}</td>
+                ${c.extra_headers.map((h) => `<td class="muted">${esc(r.extra[h] || "")}</td>`).join("")}
+                <td>${r.per_1x != null ? `${r.per_1x.toFixed(2)} ${esc(c.unit)}` : esc(r.raw_vol)}</td>
+                <td class="vol-highlight">${tot != null ? `${tot.toFixed(2)} ${esc(c.unit)}` : "—"}</td>
+              </tr>`;
+            })
+            .join("");
+
+          return `<div class="sop-calc-card">
+            <div class="sop-calc-hdr">
+              <strong>Master Mix</strong>
+              <div class="spacer"></div>
+              <label>Samples <input type="number" min="1" step="1" value="${n}" data-calc="samples" /></label>
+              <label>Overage % <input type="number" min="0" step="1" value="${ov}" data-calc="overage" /></label>
+              <span class="chip blue">${mult.toFixed(2)}&times;</span>
+            </div>
+            <table class="clean-table">
+              <thead>
+                <tr>
+                  <th>Reagent</th>
+                  ${c.extra_headers.map((h) => `<th>${esc(h)}</th>`).join("")}
+                  <th>${esc(c.vol_header)}</th>
+                  <th>Total Volume</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rows}
+                <tr style="background:var(--sidebar)">
+                  <td><strong>Total</strong></td>
+                  ${c.extra_headers.map(() => `<td></td>`).join("")}
+                  <td><strong>${s1.toFixed(2)} ${esc(c.unit)}</strong></td>
+                  <td class="vol-highlight">${sTot.toFixed(2)} ${esc(c.unit)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>`;
+        }
+        if (blk.type === "step") {
+          const s = blk.step;
+          const isChk = checked.has(s.id);
+          return `<div class="step-row ${isChk ? "checked" : ""}" data-step="${esc(s.id)}">
+            <input type="checkbox" class="row-check" style="margin-top:2px" ${isChk ? "checked" : ""} />
+            <div style="flex:1">
+              <div class="step-text"><span class="step-num">${s.index}.</span> ${esc(s.text)}</div>
+            </div>
+            ${s.timers
+              .map(
+                (tm) =>
+                  `<button type="button" class="chip blue" data-tm-sec="${tm.seconds}" data-tm-lbl="${esc(`${p.title} #${s.index} (${tm.label})`)}">⏱ ${esc(tm.label)}</button>`
+              )
+              .join("")}
+          </div>`;
+        }
+        return "";
+      })
+      .join("");
+
+    canvas.innerHTML = `
+      <div class="page-hdr">
+        <div>
+          <h1>${esc(p.title)}</h1>
+          <p>${esc(p.category)} · v${esc(p.version)} · <code>${esc(p.slug)}.md</code></p>
+        </div>
+        <button type="button" class="ghost-btn" id="btn-sop-edit">Edit Markdown</button>
+      </div>
+
+      ${
+        run
+          ? `<div class="sop-calc-card" style="padding:13px 15px;background:var(--tint);border-color:var(--ring)">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <span class="live-dot"></span>
+                <strong style="color:var(--fg)">Active Bench Run #${run.id}</strong>
+                <span class="muted">${checked.size} of ${p.step_count} steps</span>
+                <div class="spacer"></div>
+                <input type="text" class="text-in" id="run-batch" value="${esc(run.batch_id)}" placeholder="Batch ID" style="width:120px;min-height:30px;padding:3px 8px" />
+              </div>
+              <textarea class="text-in" id="run-notes" rows="2" placeholder="Run deviations, reagent lots, or observations (auto-saved)…" style="width:100%;margin-top:10px">${esc(run.deviation_notes)}</textarea>
+            </div>`
+          : ""
+      }
+
+      ${blocksHtml}
+
+      <details style="border-top:1px solid var(--line);padding-top:12px">
+        <summary style="cursor:pointer;color:var(--mute);font-size:13px">Dilution calculator (C₁V₁ = C₂V₂)${pastRuns.length ? ` &amp; ${pastRuns.length} completed runs` : ""}</summary>
+        <div style="margin-top:12px;display:flex;flex-direction:column;gap:14px">
+          <div class="toolbar-row">
+            <label class="muted">Stock C₁ <input type="number" class="text-in" id="dc-c1" value="100" style="width:80px" /></label>
+            <label class="muted">Target C₂ <input type="number" class="text-in" id="dc-c2" value="10" style="width:80px" /></label>
+            <label class="muted">Final V₂ (µL) <input type="number" class="text-in" id="dc-v2" value="50" style="width:80px" /></label>
+            <span id="dc-out" style="font-size:13px">Add <strong>5.00 µL</strong> stock + <strong>45.00 µL</strong> diluent</span>
+          </div>
+          ${pastRuns
+            .map(
+              (r) =>
+                `<div class="row-sub"><strong>Run #${r.id}</strong> (${esc(r.completed_at.slice(0, 16).replace("T", " "))}, N=${r.sample_count}) — ${esc(r.deviation_notes || "No deviations")}</div>`
+            )
+            .join("")}
+        </div>
+      </details>
+    `;
+
+    canvas.querySelector("#btn-sop-edit").addEventListener("click", () => openProtocolEditorSheet(p));
+
+    // Dilution helper
+    const updDil = () => {
+      const c1 = Number(canvas.querySelector("#dc-c1").value);
+      const c2 = Number(canvas.querySelector("#dc-c2").value);
+      const v2 = Number(canvas.querySelector("#dc-v2").value);
+      const out = canvas.querySelector("#dc-out");
+      if (c1 > 0 && c2 > 0 && v2 > 0 && c2 <= c1) {
+        const v1 = (c2 * v2) / c1;
+        out.innerHTML = `Add <strong>${v1.toFixed(2)} µL</strong> stock + <strong>${(v2 - v1).toFixed(2)} µL</strong> diluent`;
+      } else {
+        out.textContent = "Check C₁ ≥ C₂ > 0";
+      }
+    };
+    ["#dc-c1", "#dc-c2", "#dc-v2"].forEach((s) => canvas.querySelector(s).addEventListener("input", updDil));
+
+    // Timer chips & Steps
+    canvas.querySelectorAll("[data-tm-sec]").forEach((btn) =>
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        startTimer(btn.dataset.tmLbl, Number(btn.dataset.tmSec));
+      })
+    );
+
+    canvas.querySelectorAll("[data-step]").forEach((row) =>
+      row.addEventListener("click", async () => {
+        const sid = row.dataset.step;
+        if (state.currentRun) {
+          const set = new Set(state.currentRun.checked_steps);
+          set.has(sid) ? set.delete(sid) : set.add(sid);
+          state.currentRun = await api(`/api/runs/${state.currentRun.id}`, {
+            method: "PATCH",
+            body: { checked_steps: Array.from(set) },
+          });
+        } else {
+          state.previewSteps.has(sid) ? state.previewSteps.delete(sid) : state.previewSteps.add(sid);
+        }
+        renderProtocolRunner(canvas);
+      })
+    );
+
+    let deb = null;
+    canvas.querySelectorAll("[data-calc]").forEach((inp) =>
+      inp.addEventListener("input", () => {
+        const k = inp.dataset.calc;
+        const val = Math.max(k === "samples" ? 1 : 0, Number(inp.value || 0));
+        if (state.currentRun) {
+          if (k === "samples") state.currentRun.sample_count = val;
+          else state.currentRun.overage_pct = val;
+          clearTimeout(deb);
+          deb = setTimeout(async () => {
+            state.currentRun = await api(`/api/runs/${state.currentRun.id}`, {
+              method: "PATCH",
+              body: { sample_count: state.currentRun.sample_count, overage_pct: state.currentRun.overage_pct },
+            });
+            renderProtocolRunner(canvas);
+          }, 260);
+        } else {
+          state.previewCalc[k] = val;
+          renderProtocolRunner(canvas);
+        }
+      })
+    );
+
+    if (run) {
+      ["#run-batch", "#run-notes"].forEach((sel) =>
+        canvas.querySelector(sel).addEventListener("input", () => {
+          clearTimeout(deb);
+          deb = setTimeout(async () => {
+            if (!state.currentRun) return;
+            state.currentRun = await api(`/api/runs/${state.currentRun.id}`, {
+              method: "PATCH",
+              body: {
+                batch_id: canvas.querySelector("#run-batch")?.value ?? "",
+                deviation_notes: canvas.querySelector("#run-notes")?.value ?? "",
+              },
+            });
+          }, 350);
+        })
+      );
+    }
+  }
+
+  /* =========================================================
+     MODAL SHEETS
+     ========================================================= */
+  function openConfirmSheet(title, message, onConfirm) {
+    openSheet(title, `
+      <p>${esc(message)}</p>
+      <div class="modal-btns">
+        <button type="button" class="ghost-btn" id="cf-no">Cancel</button>
+        <button type="button" class="primary-btn" id="cf-yes">Confirm</button>
+      </div>
+    `, (root) => {
+      root.querySelector("#cf-no").addEventListener("click", closeSheet);
+      root.querySelector("#cf-yes").addEventListener("click", async () => {
+        closeSheet();
+        await onConfirm();
+      });
+    });
+  }
+
+  function openTaskSheet(existing = null) {
+    const t = existing || {
+      title: "",
+      scheduled_date: todayIso(),
+      start_time: "",
+      duration_min: 60,
+      project_slug: "",
+      protocol_slug: "",
+      notes: "",
+    };
+    const projOpts =
+      `<option value="">None</option>` +
+      activeProjects()
+        .map((p) => `<option value="${esc(p.slug)}" ${p.slug === t.project_slug ? "selected" : ""}>${esc(p.name)}</option>`)
+        .join("");
+    const sopOpts =
+      `<option value="">None</option>` +
+      state.protocols
+        .map((p) => `<option value="${esc(p.slug)}" ${p.slug === t.protocol_slug ? "selected" : ""}>${esc(p.title)}</option>`)
+        .join("");
+
+    openSheet(existing ? "Edit Task" : "New Bench Task", `
+      <form id="f-task" class="modal-body">
+        <label class="field">Task
+          <input type="text" id="tk-title" value="${esc(t.title)}" placeholder="e.g. Stain batch B05 PEN slides" required autofocus />
+        </label>
+        <div class="field-grid">
+          <label class="field">Date <input type="date" id="tk-date" value="${esc(t.scheduled_date)}" required /></label>
+          <label class="field">Time (optional) <input type="time" id="tk-time" value="${esc(t.start_time)}" /></label>
+          <label class="field">Duration (min) <input type="number" id="tk-dur" min="5" step="5" value="${t.duration_min}" /></label>
+          <label class="field">Project <select id="tk-proj">${projOpts}</select></label>
+        </div>
+        <label class="field">Linked Protocol <select id="tk-sop">${sopOpts}</select></label>
+        <label class="field">Notes <input type="text" id="tk-notes" value="${esc(t.notes || "")}" placeholder="Optional note" /></label>
+        <div class="modal-btns">
+          <button type="button" class="ghost-btn" id="tk-cancel">Cancel</button>
+          <button type="submit" class="primary-btn">${existing ? "Save" : "Add Task"}</button>
+        </div>
+      </form>
+    `, (root) => {
+      root.querySelector("#tk-cancel").addEventListener("click", closeSheet);
+      root.querySelector("#f-task").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const payload = {
+          title: root.querySelector("#tk-title").value,
+          scheduled_date: root.querySelector("#tk-date").value,
+          start_time: root.querySelector("#tk-time").value,
+          duration_min: Number(root.querySelector("#tk-dur").value || 60),
+          project_slug: root.querySelector("#tk-proj").value || null,
+          protocol_slug: root.querySelector("#tk-sop").value,
+          notes: root.querySelector("#tk-notes").value,
+        };
+        if (existing) await api(`/api/tasks/${existing.id}`, { method: "PATCH", body: payload });
+        else await api("/api/tasks", { method: "POST", body: payload });
+        closeSheet();
+        toast(existing ? "Task updated" : "Task added");
+        await loadAll();
+      });
+    });
+  }
+
+  function openStampSheet() {
+    const tplOpts = state.templates
+      .map((t) => `<option value="${t.id}">${esc(t.name)} (${t.steps.length} days)</option>`)
+      .join("");
+    const projOpts =
+      `<option value="">None</option>` +
+      activeProjects()
+        .map((p) => `<option value="${esc(p.slug)}">${esc(p.name)}</option>`)
+        .join("");
+
+    openSheet("Schedule Multi-Day Experiment", `
+      <form id="f-stamp" class="modal-body">
+        <label class="field">Workflow Template <select id="st-tpl">${tplOpts}</select></label>
+        <label class="field">Experiment Title <input type="text" id="st-title" required /></label>
+        <div class="field-grid">
+          <label class="field">Day 0 Start Date <input type="date" id="st-date" value="${todayIso()}" required /></label>
+          <label class="field">Batch ID (optional) <input type="text" id="st-batch" placeholder="e.g. B05" /></label>
+        </div>
+        <label class="field">Project <select id="st-proj">${projOpts}</select></label>
+        <div id="st-preview" class="list-rows" style="background:var(--sidebar);padding:8px 14px;border-radius:10px"></div>
+        <div class="modal-btns">
+          <button type="button" class="ghost-btn" id="st-tpls" style="margin-right:auto">Edit Templates</button>
+          <button type="submit" class="primary-btn">Schedule</button>
+        </div>
+      </form>
+    `, (root) => {
+      const sel = root.querySelector("#st-tpl");
+      const inpT = root.querySelector("#st-title");
+      const inpD = root.querySelector("#st-date");
+      const upd = () => {
+        const tpl = state.templates.find((x) => String(x.id) === sel.value);
+        if (!tpl) return;
+        if (!inpT.value) inpT.value = tpl.name;
+        const base = new Date(`${inpD.value}T00:00:00`);
+        root.querySelector("#st-preview").innerHTML = tpl.steps
+          .map((s) => {
+            const d = new Date(base);
+            d.setDate(d.getDate() + Number(s.day_offset || 0));
+            const iso = isNaN(d) ? "" : d.toISOString().slice(0, 10);
+            return `<div class="row-sub" style="padding:3px 0"><strong>Day +${s.day_offset} (${esc(iso)})</strong> — ${esc(s.title)}</div>`;
+          })
+          .join("");
+      };
+      sel.addEventListener("change", () => { inpT.value = ""; upd(); });
+      inpD.addEventListener("change", upd);
+      upd();
+
+      root.querySelector("#st-tpls").addEventListener("click", openTemplatesSheet);
+      root.querySelector("#f-stamp").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        await api("/api/experiments", {
+          method: "POST",
+          body: {
+            template_id: Number(sel.value),
+            title: inpT.value,
+            start_date: inpD.value,
+            batch_id: root.querySelector("#st-batch").value,
+            project_slug: root.querySelector("#st-proj").value || null,
+          },
+        });
+        closeSheet();
+        toast("Experiment scheduled");
+        await loadAll();
+      });
+    });
+  }
+
+  function openTemplatesSheet() {
+    const sopOpts =
+      `<option value="">No SOP</option>` +
+      state.protocols.map((p) => `<option value="${esc(p.slug)}">${esc(p.title)}</option>`).join("");
+
+    openSheet("Workflow Templates", `
+      <div class="list-rows">
+        ${state.templates
+          .map(
+            (t) => `
+          <div class="list-row">
+            <div class="row-main">
+              <div class="row-title">${esc(t.name)}</div>
+              <div class="row-sub">${t.steps.length} steps · ${esc(t.description)}</div>
+            </div>
+            <button type="button" class="mini-btn" data-del-tpl="${t.id}"><svg class="icon"><use href="#i-trash" /></svg></button>
+          </div>`
+          )
+          .join("")}
+      </div>
+      <form id="f-ntpl" class="modal-body" style="border-top:1px solid var(--line);padding-top:12px">
+        <strong>New Template</strong>
+        <div class="field-grid">
+          <label class="field">Name <input type="text" id="nt-name" placeholder="e.g. ALI Culture Timecourse" required /></label>
+          <label class="field">Description <input type="text" id="nt-desc" /></label>
+        </div>
+        <div id="nt-rows" style="display:flex;flex-direction:column;gap:8px"></div>
+        <div class="modal-btns">
+          <button type="button" class="ghost-btn" id="nt-add" style="margin-right:auto">+ Add Step</button>
+          <button type="submit" class="primary-btn">Save Template</button>
+        </div>
+      </form>
+    `, (root) => {
+      const box = root.querySelector("#nt-rows");
+      const addRow = (day) => {
+        const d = document.createElement("div");
+        d.style.cssText = "display:flex;gap:6px;flex-wrap:wrap";
+        d.innerHTML = `
+          <input type="number" class="text-in s-day" value="${day}" style="width:66px" title="Day offset" />
+          <input type="text" class="text-in s-title" placeholder="Step title" style="flex:1;min-width:160px" required />
+          <input type="time" class="text-in s-time" value="09:30" />
+          <select class="text-in s-sop">${sopOpts}</select>
+        `;
+        box.appendChild(d);
+      };
+      addRow(0);
+      addRow(1);
+      root.querySelector("#nt-add").addEventListener("click", () => addRow(box.children.length));
+      root.querySelectorAll("[data-del-tpl]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          await api(`/api/templates/${btn.dataset.delTpl}`, { method: "DELETE" });
+          state.templates = await api("/api/templates");
+          openTemplatesSheet();
+        })
+      );
+      root.querySelector("#f-ntpl").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const steps = Array.from(box.children).map((r) => ({
+          day_offset: Number(r.querySelector(".s-day").value || 0),
+          title: r.querySelector(".s-title").value,
+          start_time: r.querySelector(".s-time").value,
+          duration_min: 90,
+          protocol_slug: r.querySelector(".s-sop").value,
+        }));
+        await api("/api/templates", {
+          method: "POST",
+          body: { name: root.querySelector("#nt-name").value, description: root.querySelector("#nt-desc").value, steps },
+        });
+        state.templates = await api("/api/templates");
+        toast("Template saved");
+        openStampSheet();
+      });
+    }, true);
+  }
+
+  function openNewProjectSheet() {
+    openSheet("New Project", `
+      <form id="f-nproj" class="modal-body">
+        <label class="field">Project Name <input type="text" id="np-name" required autofocus /></label>
+        <label class="field">Target LCM Compartments <input type="text" id="np-comps" value="EPITHELIAL, STROMA, TUMOR, IMMUNE" /></label>
+        <div class="modal-btns"><button type="submit" class="primary-btn">Create</button></div>
+      </form>
+    `, (root) => {
+      root.querySelector("#f-nproj").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        await api("/api/projects", {
+          method: "POST",
+          body: {
+            name: root.querySelector("#np-name").value,
+            compartments: root.querySelector("#np-comps").value.split(",").map((s) => s.trim()).filter(Boolean),
+          },
+        });
+        closeSheet();
+        await loadAll();
+      });
+    });
+  }
+
+  function openEditProjectSheet(proj) {
+    const ov = proj.funnel_overrides || {};
+    openSheet(`Edit ${proj.name}`, `
+      <form id="f-eproj" class="modal-body">
+        <div class="field-grid">
+          <label class="field">Display Name <input type="text" id="ep-name" value="${esc(proj.name)}" required /></label>
+          <label class="field">Target Compartments <input type="text" id="ep-comps" value="${esc(proj.compartments.join(", "))}" /></label>
+        </div>
+        <label class="field">Current Milestone <input type="text" id="ep-mile" value="${esc(proj.milestone)}" placeholder="e.g. Manuscript ready; validating fresh tissue" /></label>
+        <label class="field">Next Concrete Action <input type="text" id="ep-next" value="${esc(proj.next_action)}" /></label>
+        <label class="field">Active Blocker (leave empty if none) <input type="text" id="ep-blk" value="${esc(proj.blocker)}" /></label>
+        <div class="muted">Cohort Funnel Overrides (leave blank to use live LCM counts)</div>
+        <div class="field-grid" style="grid-template-columns:repeat(5,1fr)">
+          <label class="field">Cases <input type="number" min="0" id="f-c" value="${ov.cases ?? ""}" placeholder="${proj.funnel_live.blocks}" /></label>
+          <label class="field">Dissect <input type="number" min="0" id="f-d" value="${ov.dissected ?? ""}" placeholder="${proj.funnel_live.dissected}" /></label>
+          <label class="field">QC <input type="number" min="0" id="f-q" value="${ov.qc_passed ?? ""}" placeholder="${proj.funnel_live.qc_passed}" /></label>
+          <label class="field">Seq <input type="number" min="0" id="f-s" value="${ov.sequenced ?? ""}" placeholder="${proj.funnel_live.sequenced}" /></label>
+          <label class="field">Analyzed <input type="number" min="0" id="f-a" value="${ov.analyzed ?? ""}" placeholder="0" /></label>
+        </div>
+        <div class="modal-btns">
+          <button type="button" class="ghost-btn" onclick="document.getElementById('modal-close').click()">Cancel</button>
+          <button type="submit" class="primary-btn">Save</button>
+        </div>
+      </form>
+    `, (root) => {
+      root.querySelector("#f-eproj").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const num = (s) => (root.querySelector(s).value.trim() === "" ? null : Number(root.querySelector(s).value));
+        await api(`/api/projects/${encodeURIComponent(proj.slug)}`, {
+          method: "PATCH",
+          body: {
+            name: root.querySelector("#ep-name").value,
+            compartments: root.querySelector("#ep-comps").value,
+            milestone: root.querySelector("#ep-mile").value,
+            next_action: root.querySelector("#ep-next").value,
+            blocker: root.querySelector("#ep-blk").value,
+            funnel_overrides: {
+              cases: num("#f-c"),
+              dissected: num("#f-d"),
+              qc_passed: num("#f-q"),
+              sequenced: num("#f-s"),
+              analyzed: num("#f-a"),
+            },
+          },
+        });
+        closeSheet();
+        toast("Project updated");
+        await loadAll();
+      });
+    }, true);
+  }
+
+  function openBlockSheet(existing = null) {
+    const defProj = state.lcmProject || activeProjects()[0]?.slug || "";
+    const projOpts = activeProjects()
+      .map((p) => `<option value="${esc(p.slug)}" ${(existing?.project_slug || defProj) === p.slug ? "selected" : ""}>${esc(p.name)}</option>`)
+      .join("");
+
+    openSheet(existing ? `Block ${existing.block_id}` : "Add Block / Case", `
+      <form id="f-blk" class="modal-body">
+        ${!existing ? `<label class="field">Project <select id="bk-proj">${projOpts}</select></label>` : ""}
+        <div class="field-grid">
+          <label class="field">De-identified Block ID <input type="text" id="bk-id" value="${esc(existing?.block_id || "")}" placeholder="e.g. BLK_0105" required autofocus /></label>
+          <label class="field">Subgroup <input type="text" id="bk-sub" value="${esc(existing?.subgroup || "")}" placeholder="e.g. Group A" /></label>
+          <label class="field">Slide ID <input type="text" id="bk-slide" value="${esc(existing?.slide_id || "")}" /></label>
+          <label class="field">Default Assay
+            <select id="bk-assay">
+              ${["RNA", "DNA", "Proteomics", "Other"].map((a) => `<option value="${a}" ${existing?.default_assay === a ? "selected" : ""}>${a}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        ${
+          !existing
+            ? `<label class="field">Initialize Target Compartments
+                <select id="bk-init">
+                  <option value="need">Set project compartments to Need</option>
+                  <option value="queued">Set project compartments to Queued</option>
+                  <option value="none">Leave blank</option>
+                </select>
+              </label>`
+            : ""
+        }
+        <label class="field">Notes <input type="text" id="bk-notes" value="${esc(existing?.notes || "")}" /></label>
+        <div class="modal-btns">
+          ${existing ? `<button type="button" class="ghost-btn danger-text" id="bk-del" style="margin-right:auto">Delete Block</button>` : ""}
+          <button type="submit" class="primary-btn">${existing ? "Save" : "Add Block"}</button>
+        </div>
+      </form>
+    `, (root) => {
+      if (existing) {
+        root.querySelector("#bk-del").addEventListener("click", () => {
+          openConfirmSheet(`Delete ${existing.block_id}?`, "All compartment records on this block will be removed.", async () => {
+            await api(`/api/lcm/blocks/${existing.id}`, { method: "DELETE" });
+            await loadAll();
+          });
+        });
+      }
+      root.querySelector("#f-blk").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (existing) {
+          await api(`/api/lcm/blocks/${existing.id}`, {
+            method: "PATCH",
+            body: {
+              block_id: root.querySelector("#bk-id").value,
+              subgroup: root.querySelector("#bk-sub").value,
+              slide_id: root.querySelector("#bk-slide").value,
+              default_assay: root.querySelector("#bk-assay").value,
+              notes: root.querySelector("#bk-notes").value,
+            },
+          });
+        } else {
+          const ps = root.querySelector("#bk-proj").value;
+          const proj = state.projects.find((x) => x.slug === ps);
+          const init = root.querySelector("#bk-init").value;
+          await api("/api/lcm/blocks", {
+            method: "POST",
+            body: {
+              project_slug: ps,
+              block_id: root.querySelector("#bk-id").value,
+              subgroup: root.querySelector("#bk-sub").value,
+              slide_id: root.querySelector("#bk-slide").value,
+              default_assay: root.querySelector("#bk-assay").value,
+              notes: root.querySelector("#bk-notes").value,
+              init_compartments: init === "none" ? [] : proj?.compartments || [],
+              init_status: init === "none" ? "need" : init,
+            },
+          });
+          state.lcmProject = ps;
+        }
+        closeSheet();
+        await loadAll();
+      });
+    });
+  }
+
+  function openLcmTargetSheet(block, comp, existing) {
+    const t = existing || {
+      status: "need",
+      assay: block.default_assay || "RNA",
+      slide_id: block.slide_id || "",
+      cap_tube_id: "",
+      batch_id: "",
+      target_amount: "",
+      collected_amount: "",
+      unit: "cells",
+      rin: "",
+      qubit: "",
+      library_id: "",
+      library_status: "",
+      notes: "",
+    };
+
+    openSheet(`${block.block_id} · ${comp}`, `
+      <form id="f-tgt" class="modal-body">
+        <div style="display:flex;flex-wrap:wrap;gap:6px" id="st-pills">
+          ${Object.entries(STATUS_META)
+            .map(
+              ([k, m]) =>
+                `<button type="button" class="chip ${m.cls}" data-st="${k}" style="padding:6px 11px;font-size:12.5px;${t.status === k ? "outline:2px solid var(--accent)" : ""}">${esc(m.label)}</button>`
+            )
+            .join("")}
+        </div>
+        <input type="hidden" id="tg-status" value="${esc(t.status)}" />
+
+        <div class="field-grid">
+          <label class="field">Tube / Cap ID <input type="text" id="tg-cap" value="${esc(t.cap_tube_id || "")}" placeholder="e.g. Cap-A04" /></label>
+          <label class="field">Batch ID <input type="text" id="tg-batch" value="${esc(t.batch_id || "")}" placeholder="e.g. B05" /></label>
+          <label class="field">Assay
+            <select id="tg-assay">${["RNA", "DNA", "Proteomics", "Other"].map((a) => `<option value="${a}" ${t.assay === a ? "selected" : ""}>${a}</option>`).join("")}</select>
+          </label>
+          <label class="field">Slide ID <input type="text" id="tg-slide" value="${esc(t.slide_id || "")}" /></label>
+          <label class="field">Target (${esc(t.unit || "cells")}) <input type="number" step="any" id="tg-tar" value="${t.target_amount ?? ""}" /></label>
+          <label class="field">Collected <input type="number" step="any" id="tg-col" value="${t.collected_amount ?? ""}" /></label>
+          <label class="field">RIN / DV200 <input type="number" step="any" id="tg-rin" value="${t.rin ?? ""}" /></label>
+          <label class="field">Qubit (ng/µL) <input type="number" step="any" id="tg-qub" value="${t.qubit ?? ""}" /></label>
+          <label class="field">Library ID <input type="text" id="tg-lib" value="${esc(t.library_id || "")}" /></label>
+          <label class="field">Unit
+            <select id="tg-unit">${["cells", "µm²", "caps", "ROIs", "sections"].map((u) => `<option value="${u}" ${(t.unit || "cells") === u ? "selected" : ""}>${u}</option>`).join("")}</select>
+          </label>
+        </div>
+        <label class="field">Notes <input type="text" id="tg-notes" value="${esc(t.notes || "")}" /></label>
+        <div class="modal-btns">
+          ${existing ? `<button type="button" class="ghost-btn danger-text" id="tg-clear" style="margin-right:auto">Clear cell</button>` : ""}
+          <button type="submit" class="primary-btn">Save</button>
+        </div>
+      </form>
+    `, (root) => {
+      const stIn = root.querySelector("#tg-status");
+      root.querySelectorAll("[data-st]").forEach((b) =>
+        b.addEventListener("click", () => {
+          stIn.value = b.dataset.st;
+          root.querySelectorAll("[data-st]").forEach((x) => (x.style.outline = x === b ? "2px solid var(--accent)" : ""));
+        })
+      );
+      if (existing) {
+        root.querySelector("#tg-clear").addEventListener("click", async () => {
+          await api("/api/lcm/targets", {
+            method: "PUT",
+            body: { project_slug: block.project_slug, block_id: block.block_id, compartment: comp, status: "clear" },
+          });
+          closeSheet();
+          await loadAll();
+        });
+      }
+      root.querySelector("#f-tgt").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const num = (s) => (root.querySelector(s).value.trim() === "" ? null : Number(root.querySelector(s).value));
+        await api("/api/lcm/targets", {
+          method: "PUT",
+          body: {
+            project_slug: block.project_slug,
+            block_id: block.block_id,
+            compartment: comp,
+            status: stIn.value,
+            cap_tube_id: root.querySelector("#tg-cap").value,
+            batch_id: root.querySelector("#tg-batch").value,
+            assay: root.querySelector("#tg-assay").value,
+            slide_id: root.querySelector("#tg-slide").value,
+            target_amount: num("#tg-tar"),
+            collected_amount: num("#tg-col"),
+            rin: num("#tg-rin"),
+            qubit: num("#tg-qub"),
+            library_id: root.querySelector("#tg-lib").value,
+            unit: root.querySelector("#tg-unit").value,
+            notes: root.querySelector("#tg-notes").value,
+          },
+        });
+        closeSheet();
+        await loadAll();
+      });
+    }, true);
+  }
+
+  function openCsvImportSheet() {
+    const defProj = state.lcmProject || activeProjects()[0]?.slug || "";
+    const projOpts = activeProjects()
+      .map((p) => `<option value="${esc(p.slug)}" ${defProj === p.slug ? "selected" : ""}>${esc(p.name)}</option>`)
+      .join("");
+
+    openSheet("Import CSV", `
+      <form id="f-csv" class="modal-body">
+        <div class="field-grid">
+          <label class="field">Project <select id="ci-proj">${projOpts}</select></label>
+          <label class="field">CSV File <input type="file" id="ci-file" accept=".csv,text/csv" required /></label>
+        </div>
+        <div id="ci-map" hidden class="modal-body"></div>
+        <div class="modal-btns">
+          <button type="submit" class="primary-btn" id="ci-go" disabled>Import</button>
+        </div>
+      </form>
+    `, (root) => {
+      let csvText = "";
+      let headers = [];
+      const guess = (arr) => headers.find((h) => arr.includes(h.toLowerCase().trim())) || "";
+      const opts = (sel = "", empty = true) =>
+        (empty ? `<option value="">(None)</option>` : "") +
+        headers.map((h) => `<option value="${esc(h)}" ${h === sel ? "selected" : ""}>${esc(h)}</option>`).join("");
+
+      root.querySelector("#ci-file").addEventListener("change", async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        csvText = await file.text();
+        const prev = await api("/api/lcm/csv-preview", { method: "POST", body: { csv_text: csvText } });
+        headers = prev.headers || [];
+        if (!headers.length) return;
+        const mode = guess(["has_lcm"]) ? "blocks" : "targets";
+        const pObj = state.projects.find((p) => p.slug === root.querySelector("#ci-proj").value);
+
+        const mapBox = root.querySelector("#ci-map");
+        mapBox.hidden = false;
+        root.querySelector("#ci-go").disabled = false;
+        mapBox.innerHTML = `
+          <div class="field-grid">
+            <label class="field">CSV Format
+              <select id="ci-mode">
+                <option value="targets" ${mode === "targets" ? "selected" : ""}>Per-library / ROI rows</option>
+                <option value="blocks" ${mode === "blocks" ? "selected" : ""}>Per-block inventory</option>
+              </select>
+            </label>
+            <label class="field">Block ID Column <select id="ci-blk">${opts(guess(["block_id", "block", "case_id"]) || headers[0], false)}</select></label>
+            <label class="field">Subgroup Column <select id="ci-sub">${opts(guess(["subgroup", "grp", "group"]))}</select></label>
+            <label class="field">2nd Subgroup <select id="ci-sub2">${opts(guess(["eos_level", "grade"]))}</select></label>
+          </div>
+          <div id="ci-tbox" class="field-grid" ${mode === "blocks" ? "hidden" : ""}>
+            <label class="field">Compartment Column <select id="ci-comp">${opts(guess(["compartment", "roi"]))}</select></label>
+            <label class="field">Library ID (parses _SUFFIX) <select id="ci-lib">${opts(guess(["library_id"]))}</select></label>
+            <label class="field">Filter Column (e.g. type) <select id="ci-fcol">${opts(guess(["type"]))}</select></label>
+            <label class="field">Filter Value <input type="text" id="ci-fval" value="${guess(["type"]) ? "LCM" : ""}" /></label>
+            <label class="field">Status Column <select id="ci-st">${opts(guess(["status", "fastq_status"]))}</select></label>
+            <label class="field">Default Status
+              <select id="ci-stdef">
+                <option value="need">Need</option>
+                <option value="dissected">Dissected</option>
+                <option value="sequenced" ${guess(["library_id"]) ? "selected" : ""}>Sequenced</option>
+              </select>
+            </label>
+          </div>
+          <div id="ci-bbox" class="field-grid" ${mode === "targets" ? "hidden" : ""}>
+            <label class="field">Compartments to init <input type="text" id="ci-comps" value="${esc((pObj?.compartments || []).join(", "))}" /></label>
+            <label class="field">"Has LCM" Column <select id="ci-has">${opts(guess(["has_lcm"]))}</select></label>
+          </div>
+        `;
+        mapBox.querySelector("#ci-mode").addEventListener("change", (ev) => {
+          mapBox.querySelector("#ci-tbox").hidden = ev.target.value !== "targets";
+          mapBox.querySelector("#ci-bbox").hidden = ev.target.value !== "blocks";
+        });
+      });
+
+      root.querySelector("#f-csv").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const mode = root.querySelector("#ci-mode").value;
+        const mapping = {
+          mode,
+          block_col: root.querySelector("#ci-blk").value,
+          subgroup_cols: [root.querySelector("#ci-sub").value, root.querySelector("#ci-sub2").value].filter(Boolean),
+        };
+        if (mode === "targets") {
+          Object.assign(mapping, {
+            compartment_col: root.querySelector("#ci-comp").value,
+            library_col: root.querySelector("#ci-lib").value,
+            type_filter_col: root.querySelector("#ci-fcol").value,
+            type_filter_val: root.querySelector("#ci-fval").value,
+            status_col: root.querySelector("#ci-st").value,
+            default_status: root.querySelector("#ci-stdef").value,
+          });
+        } else {
+          Object.assign(mapping, {
+            init_compartments: root.querySelector("#ci-comps").value.split(",").map((s) => s.trim()).filter(Boolean),
+            has_lcm_col: root.querySelector("#ci-has").value,
+            have_status: "dissected",
+            need_status: "need",
+          });
+        }
+        const ps = root.querySelector("#ci-proj").value;
+        const out = await api("/api/lcm/csv-import", {
+          method: "POST",
+          body: { project_slug: ps, csv_text: csvText, mapping },
+        });
+        closeSheet();
+        state.lcmProject = ps;
+        toast(`Imported ${out.targets_upserted} targets across ${out.blocks_processed} rows`);
+        await loadAll();
+      });
+    }, true);
+  }
+
+  function openProtocolEditorSheet(existing = null) {
+    const tpl =
+      existing?.raw ||
+      `---\ntitle: New Protocol\nversion: 1.0\ncategory: Wet Lab\ntags: RNA\n---\n\n# New Protocol\n\n### Master Mix\n\n| Reagent | Stock | 1x (µL) | Notes |\n| --- | --- | --- | --- |\n| Buffer | 10x | 2.0 | |\n| Enzyme | 1x | 0.5 | |\n| H2O | - | 7.5 | |\n\n### Steps\n\n- [ ] Mix gently on ice and spin (15 sec).\n- [ ] Incubate at 37 °C for 15 min.\n`;
+
+    openSheet(existing ? `Edit ${existing.slug}.md` : "New Protocol", `
+      <form id="f-sop" class="modal-body">
+        ${!existing ? `<label class="field">Filename Slug <input type="text" id="sp-slug" placeholder="e.g. smart3seq_library_prep" required autofocus /></label>` : ""}
+        <label class="field">Markdown
+          <textarea id="sp-raw" rows="16" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px">${esc(tpl)}</textarea>
+        </label>
+        <div class="modal-btns">
+          ${existing && existing.slug !== "_example_sop" ? `<button type="button" class="ghost-btn danger-text" id="sp-del" style="margin-right:auto">Delete</button>` : ""}
+          <button type="submit" class="primary-btn">Save</button>
+        </div>
+      </form>
+    `, (root) => {
+      if (existing && root.querySelector("#sp-del")) {
+        root.querySelector("#sp-del").addEventListener("click", () => {
+          openConfirmSheet(`Delete ${existing.slug}.md?`, "This deletes the Markdown file from protocols/.", async () => {
+            await api(`/api/protocols/${encodeURIComponent(existing.slug)}`, { method: "DELETE" });
+            state.subProtocol = null;
+            await loadAll();
+          });
+        });
+      }
+      root.querySelector("#f-sop").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const content = root.querySelector("#sp-raw").value;
+        const saved = existing
+          ? await api(`/api/protocols/${encodeURIComponent(existing.slug)}`, { method: "PUT", body: { content } })
+          : await api("/api/protocols", { method: "POST", body: { slug: root.querySelector("#sp-slug").value, content } });
+        closeSheet();
+        toast(`Saved ${saved.slug}.md`);
+        state.protocols = await api("/api/protocols");
+        await loadProtocolDetail(saved.slug, true);
+      });
+    }, true);
+  }
+
+  function openIcsSheet() {
+    const tok = state.icsToken ? `?token=${encodeURIComponent(state.icsToken)}` : "";
+    const url = `${window.location.origin}/api/calendar.ics${tok}`;
+    openSheet("Calendar Feed (.ics)", `
+      <p>Subscribe to this live feed in Apple Calendar, Google Calendar ("From URL"), or Outlook:</p>
+      <div style="display:flex;gap:8px">
+        <input type="text" class="text-in" id="ics-in" value="${esc(url)}" readonly style="flex:1;background:var(--field)" />
+        <button type="button" class="primary-btn" id="ics-cp">Copy</button>
+      </div>
+      <div class="modal-btns">
+        <a class="ghost-btn" href="/api/calendar.ics${tok}" download="focal.ics" style="text-decoration:none">Download .ics</a>
+      </div>
+    `, (root) => {
+      root.querySelector("#ics-cp").addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(url); } catch (_) {}
+        toast("Copied calendar URL");
+      });
+    });
+  }
+
+  function openAccountSheet() {
+    const u = state.user;
+    if (!u) return;
+    openSheet(`Account (@${u.display_name})`, `
+      <p>Signed in as <strong>${esc(u.display_name)}</strong> (${u.is_admin ? "Administrator" : "Member"}). Data is synced across all devices signed into this account.</p>
+
+      <form id="f-acc-pdir" class="modal-body" style="border-top:1px solid var(--line);padding-top:12px">
+        <label class="field">Projects Folder on Server
+          <input type="text" id="ac-pdir" value="${esc(u.projects_dir || "")}" placeholder="Uses server default if blank" />
+        </label>
+        <div class="modal-btns">
+          <button type="submit" class="ghost-btn">Save &amp; Re-Sync Folder</button>
+        </div>
+      </form>
+
+      <form id="f-acc-pw" class="modal-body" style="border-top:1px solid var(--line);padding-top:12px">
+        <strong>Change Password</strong>
+        <div class="field-grid">
+          <label class="field">Current Password <input type="password" id="ac-curpw" required /></label>
+          <label class="field">New Password <input type="password" id="ac-newpw" minlength="6" required /></label>
+        </div>
+        <div class="modal-btns">
+          <button type="submit" class="ghost-btn">Update Password</button>
+        </div>
+      </form>
+
+      ${
+        u.is_admin
+          ? `<form id="f-acc-add" class="modal-body" style="border-top:1px solid var(--line);padding-top:12px">
+              <strong>Add Account</strong>
+              <p>Public sign-up is locked. Add an isolated account for another user:</p>
+              <div class="field-grid">
+                <label class="field">Username <input type="text" id="nu-user" required /></label>
+                <label class="field">Password <input type="password" id="nu-pw" minlength="6" required /></label>
+              </div>
+              <label class="field">Projects Folder (optional) <input type="text" id="nu-pdir" placeholder="Isolated projects path" /></label>
+              <div class="modal-btns">
+                <button type="submit" class="ghost-btn">Create Account</button>
+              </div>
+            </form>`
+          : ""
+      }
+
+      <div class="modal-btns" style="border-top:1px solid var(--line);padding-top:12px;justify-content:space-between">
+        <button type="button" class="ghost-btn danger-text" id="btn-signout">Sign Out</button>
+        <button type="button" class="primary-btn" onclick="document.getElementById('modal-close').click()">Done</button>
+      </div>
+    `, (root) => {
+      root.querySelector("#f-acc-pdir").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const res = await api("/api/account/settings", {
+          method: "PATCH",
+          body: { projects_dir: root.querySelector("#ac-pdir").value },
+        });
+        state.user = res.user;
+        toast("Updated projects folder & synced");
+        closeSheet();
+        await loadAll();
+      });
+
+      root.querySelector("#f-acc-pw").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        await api("/api/account/password", {
+          method: "POST",
+          body: {
+            current_password: root.querySelector("#ac-curpw").value,
+            new_password: root.querySelector("#ac-newpw").value,
+          },
+        });
+        root.querySelector("#ac-curpw").value = "";
+        root.querySelector("#ac-newpw").value = "";
+        toast("Password updated");
+      });
+
+      const addForm = root.querySelector("#f-acc-add");
+      if (addForm) {
+        addForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const created = await api("/api/account/users", {
+            method: "POST",
+            body: {
+              username: root.querySelector("#nu-user").value,
+              password: root.querySelector("#nu-pw").value,
+              projects_dir: root.querySelector("#nu-pdir").value,
+            },
+          });
+          root.querySelector("#nu-user").value = "";
+          root.querySelector("#nu-pw").value = "";
+          root.querySelector("#nu-pdir").value = "";
+          toast(`Created account @${created.username}`);
+        });
+      }
+
+      root.querySelector("#btn-signout").addEventListener("click", async () => {
+        await api("/api/auth/logout", { method: "POST" });
+        state.user = null;
+        state.icsToken = "";
+        showAuthScreen(false);
+      });
+    }, true);
+  }
+
+  async function openUpdateSheet() {
+    openSheet("Focal Updates", `<p>Checking GitHub for updates…</p>`);
+    try {
+      const st = await api("/api/system/update-status?check=true");
+      $("#update-dot").hidden = !st.update_available;
+      const desk = window.__FOCAL_DESKTOP__ || null;
+      const shellBehind = desk && Number(desk.shellVersion || 0) < Number(st.shell_version || 0);
+
+      openSheet("Focal Updates", `
+        <div class="list-rows">
+          <div class="list-row">
+            <div class="row-main">
+              <div class="row-title">App &amp; Server Content (v${esc(st.app_version)})</div>
+              <div class="row-sub">
+                ${
+                  !st.git_enabled
+                    ? "Local directory (git not initialized)"
+                    : st.update_available
+                    ? `${st.behind_count} new commit(s) on GitHub (${esc(st.local_commit)} → ${esc(st.remote_commit)}): ${esc(st.latest_message)}`
+                    : `Up to date (${esc(st.local_commit || "latest")})`
+                }
+              </div>
+            </div>
+            ${
+              state.user?.is_admin && st.git_enabled && st.has_remote
+                ? `<button type="button" class="${st.update_available ? "primary-btn" : "ghost-btn"}" id="btn-do-pull">${st.update_available ? "Update & Reload" : "Pull Latest"}</button>`
+                : ""
+            }
+          </div>
+
+          ${
+            desk
+              ? `<div class="list-row">
+                  <div class="row-main">
+                    <div class="row-title">Desktop Wrapper (${esc(desk.platform === "mac" ? "macOS Focal.app" : "Windows Focal.exe")})</div>
+                    <div class="row-sub">
+                      ${shellBehind ? `Wrapper update available (v${desk.shellVersion} → v${st.shell_version})` : `Wrapper v${desk.shellVersion} is current`}
+                    </div>
+                  </div>
+                  <button type="button" class="${shellBehind ? "primary-btn" : "ghost-btn"}" id="btn-do-shell">Update Wrapper</button>
+                </div>`
+              : `<p style="padding:6px 10px">UI and feature updates apply automatically across all your devices when the server updates—no reinstall needed.</p>`
+          }
+        </div>
+        <div class="modal-btns">
+          <button type="button" class="ghost-btn" onclick="document.getElementById('modal-close').click()">Close</button>
+        </div>
+      `, (root) => {
+        const pullBtn = root.querySelector("#btn-do-pull");
+        if (pullBtn) {
+          pullBtn.addEventListener("click", async () => {
+            pullBtn.disabled = true;
+            pullBtn.textContent = "Updating…";
+            const res = await api("/api/system/update", { method: "POST" });
+            toast(`Updated to ${res.updated_to || "latest"} — reloading…`);
+            const waitReady = async () => {
+              for (let i = 0; i < 20; i++) {
+                await new Promise((r) => setTimeout(r, 600));
+                try {
+                  const r = await fetch("/api/auth/status", { cache: "no-store" });
+                  if (r.ok) {
+                    window.location.reload();
+                    return;
+                  }
+                } catch (_) {}
+              }
+              window.location.reload();
+            };
+            await waitReady();
+          });
+        }
+
+        const shellBtn = root.querySelector("#btn-do-shell");
+        if (shellBtn) {
+          shellBtn.addEventListener("click", () => {
+            shellBtn.disabled = true;
+            shellBtn.textContent = "Rebuilding wrapper…";
+            if (window.webkit?.messageHandlers?.focalShell) {
+              window.webkit.messageHandlers.focalShell.postMessage("update");
+            } else if (window.chrome?.webview) {
+              window.chrome.webview.postMessage("focal-update-shell");
+            }
+          });
+        }
+      });
+    } catch (_) {}
+  }
+
+  /* =========================================================
+     GLOBAL EVENTS & KEYBOARD SHORTCUTS (Peek-style)
+     ========================================================= */
+  function bindShell() {
+    // Sidebar collapse / mobile drawer
+    $("#btn-toggle-sidebar").addEventListener("click", () => {
+      if (window.innerWidth <= 840) $("#shell").classList.toggle("drawer-open");
+      else $("#shell").classList.toggle("folded");
+    });
+    $("#shade").addEventListener("click", () => $("#shell").classList.remove("drawer-open"));
+
+    // Sidebar & mobile nav clicks
+    document.addEventListener("click", (e) => {
+      const navBtn = e.target.closest("[data-nav]");
+      if (navBtn) {
+        navigate(navBtn.dataset.nav);
+        return;
+      }
+      const projBtn = e.target.closest("[data-open-proj]");
+      if (projBtn) {
+        navigate("projects", { subProject: projBtn.dataset.openProj });
+        return;
+      }
+      const tmBtn = e.target.closest("[data-tid]");
+      if (tmBtn && tmBtn.classList.contains("timer-pill")) {
+        const t = state.timers.find((x) => x.id === tmBtn.dataset.tid);
+        if (t) openTimerSheet(t);
+      }
+    });
+
+    // Top bar primary contextual button
+    $("#bar-primary-btn").addEventListener("click", async () => {
+      if (state.view === "today") openTaskSheet();
+      else if (state.view === "experiments") openStampSheet();
+      else if (state.view === "projects") {
+        if (state.subProject) {
+          const p = state.projects.find((x) => x.slug === state.subProject);
+          if (p) openEditProjectSheet(p);
+        } else {
+          await api("/api/projects/sync", { method: "POST" });
+          toast("Synced workspace projects");
+          await loadAll();
+        }
+      } else if (state.view === "lcm") openBlockSheet(null);
+      else if (state.view === "protocols") {
+        if (state.subProtocol) {
+          if (state.currentRun) {
+            await api(`/api/runs/${state.currentRun.id}`, {
+              method: "PATCH",
+              body: {
+                status: "completed",
+                batch_id: $("#run-batch")?.value ?? state.currentRun.batch_id,
+                deviation_notes: $("#run-notes")?.value ?? state.currentRun.deviation_notes,
+              },
+            });
+            toast(`Completed run #${state.currentRun.id}`);
+            await loadProtocolDetail(state.subProtocol.slug, true);
+            await loadAll();
+          } else {
+            const r = await api("/api/runs", {
+              method: "POST",
+              body: {
+                protocol_slug: state.subProtocol.slug,
+                sample_count: state.previewCalc.samples,
+                overage_pct: state.previewCalc.overage,
+              },
+            });
+            toast(`Started bench run #${r.id}`);
+            await loadProtocolDetail(state.subProtocol.slug, true);
+            await loadAll();
+          }
+        } else {
+          openProtocolEditorSheet(null);
+        }
+      }
+    });
+
+    $("#btn-ics-open").addEventListener("click", openIcsSheet);
+    $("#btn-account-open").addEventListener("click", openAccountSheet);
+    $("#btn-update-open").addEventListener("click", openUpdateSheet);
+
+    $("#auth-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errEl = $("#auth-error");
+      errEl.hidden = true;
+      const mode = $("#auth-form").dataset.mode;
+      const endpoint = mode === "setup" ? "/api/auth/setup" : "/api/auth/login";
+      const body = {
+        username: $("#auth-user").value.trim(),
+        password: $("#auth-pass").value,
+      };
+      if (mode === "setup") {
+        body.projects_dir = $("#auth-pdir").value.trim();
+      }
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          errEl.textContent = data.detail || "Sign in failed";
+          errEl.hidden = false;
+          return;
+        }
+        $("#auth-pass").value = "";
+        await enterAuthenticatedApp(data.user);
+      } catch (err) {
+        errEl.textContent = err.message || "Network error";
+        errEl.hidden = false;
+      }
+    });
+
+    // Search filter
+    let sDeb = null;
+    $("#global-search").addEventListener("input", (e) => {
+      state.query = e.target.value.trim();
+      clearTimeout(sDeb);
+      sDeb = setTimeout(async () => {
+        if (state.view === "lcm") await loadLcm();
+        renderCanvas();
+      }, 150);
+    });
+
+    // Modal close
+    $("#modal-close").addEventListener("click", closeSheet);
+    $("#modal-bg").addEventListener("click", (e) => {
+      if (e.target.id === "modal-bg") closeSheet();
+    });
+
+    // Peek-style keyboard shortcuts: '/' to filter, 'Esc' to close modal or step back
+    document.addEventListener("keydown", (e) => {
+      const inField = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
+      if (e.key === "/" && !inField && !$("#modal-bg").classList.contains("show")) {
+        e.preventDefault();
+        $("#global-search").focus();
+      } else if (e.key === "Escape") {
+        if ($("#modal-bg").classList.contains("show")) {
+          closeSheet();
+        } else if (inField) {
+          document.activeElement.blur();
+        } else if (state.view === "projects" && state.subProject) {
+          navigate("projects");
+        } else if (state.view === "protocols" && state.subProtocol) {
+          navigate("protocols");
+        }
+      }
+    });
+
+    // Native macOS Focal.app WKWebView menu bridge
+    window.addEventListener("message", (e) => {
+      const t = e.data?.type;
+      if (!t) return;
+      if (t === "focal-nav" && e.data.view) navigate(e.data.view);
+      else if (t === "focal-find") $("#global-search").focus();
+      else if (t === "focal-new") $("#bar-primary-btn").click();
+    });
+  }
+
+  async function enterAuthenticatedApp(user) {
+    state.user = user;
+    state.icsToken = user.ics_token || "";
+    $("#account-label").textContent = `@${user.display_name}`;
+    $("#auth-screen").hidden = true;
+    $("#shell").hidden = false;
+    await loadAll();
+    try {
+      const st = await api("/api/system/update-status?check=false");
+      $("#update-dot").hidden = !st.update_available;
+    } catch (_) {}
+  }
+
+  async function boot() {
+    initTheme();
+    bindShell();
+    const auth = await api("/api/auth/status");
+    state.serverShellVersion = auth.shell_version || 3;
+    if (!auth.authenticated) {
+      showAuthScreen(Boolean(auth.setup_required));
+      return;
+    }
+    await enterAuthenticatedApp(auth.user);
+  }
+
+  boot();
+})();
