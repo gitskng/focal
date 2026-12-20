@@ -399,5 +399,6 @@ def save_protocol(slug_or_title: str, content: str, is_new: bool = False) -> dic
 
 def delete_protocol(slug: str) -> None:
     path = _resolve_existing_protocol(slug)
-    if path and path.is_file():
-        path.unlink()
+    if not path or not path.is_file():
+        raise KeyError(f"Protocol '{slug}' not found")
+    path.unlink()

@@ -70,9 +70,10 @@ def get_paths() -> dict[str, Path]:
         users_db_dir.mkdir(parents=True, exist_ok=True)
         db_path = users_db_dir / f"{uname}.db"
         protocols_dir = base_protocols_dir / "users" / uname
+        is_new_pdir = not protocols_dir.exists()
         protocols_dir.mkdir(parents=True, exist_ok=True)
         starter = base_protocols_dir / "_example_sop.md"
-        if starter.is_file() and not any(protocols_dir.glob("*.md")):
+        if is_new_pdir and starter.is_file():
             shutil.copy2(starter, protocols_dir / "_example_sop.md")
         pdir_str = (user.get("projects_dir") or "").strip()
         projects_dir = Path(pdir_str).expanduser() if pdir_str else default_projects_dir()
@@ -1220,6 +1221,21 @@ def update_protocol_run(run_id: int, fields: dict[str, Any]) -> dict[str, Any]:
     run = get_protocol_run(run_id)
     assert run is not None
     return run
+
+
+def cleanup_deleted_protocol(slug: str) -> None:
+    clean = slug.strip()
+    if not clean:
+        return
+    with connect() as conn:
+        conn.execute(
+            "UPDATE protocol_runs SET status = 'cancelled', completed_at = ? WHERE protocol_slug = ? AND status = 'active'",
+            (now_iso(), clean),
+        )
+        conn.execute(
+            "UPDATE tasks SET protocol_slug = '' WHERE protocol_slug = ?",
+            (clean,),
+        )
 
 
 def get_briefing() -> dict[str, Any]:

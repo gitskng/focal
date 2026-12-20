@@ -258,6 +258,11 @@ def cmd_protocol(args: argparse.Namespace) -> None:
             return
         for p in items:
             print(f"  {p['slug']} — {p['title']} (v{p['version']}, {p['step_count']} steps, {p['calculator_count']} calculators)")
+    elif args.subcmd == "rm":
+        db.init_db()
+        markdown_sop.delete_protocol(args.slug)
+        db.cleanup_deleted_protocol(args.slug)
+        print(f"Removed protocol '{args.slug}'.")
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
@@ -464,10 +469,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--notes")
     p_lcm.set_defaults(func=cmd_lcm)
 
-    p_prot = sub.add_parser("protocol", help="List Markdown SOPs")
+    p_prot = sub.add_parser("protocol", help="List or remove protocols")
     prot_sub = p_prot.add_subparsers(dest="subcmd", required=True)
     p_prl = prot_sub.add_parser("list")
     p_prl.add_argument("--json", action="store_true")
+    p_prr = prot_sub.add_parser("rm")
+    p_prr.add_argument("slug")
     p_prot.set_defaults(func=cmd_protocol)
 
     p_srv = sub.add_parser("serve", help="Run the Focal FastAPI web server")

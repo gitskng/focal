@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, markdown_sop, sync
 
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -947,6 +947,7 @@ async def api_update_protocol(slug: str, request: Request):
 def api_delete_protocol(slug: str):
     try:
         markdown_sop.delete_protocol(slug)
+        db.cleanup_deleted_protocol(slug)
         return {"ok": True}
     except Exception as exc:
         raise _handle_err(exc)

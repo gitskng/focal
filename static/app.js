@@ -1676,6 +1676,24 @@
   }
 
   /* --- 5. PROTOCOLS GALLERY & FOCUSED RUNNER --- */
+  function confirmRemoveProtocol(prot) {
+    if (!prot) return;
+    const fname = prot.filename || `${prot.slug}.${prot.format === "html" ? "html" : "md"}`;
+    openConfirmSheet(
+      "Remove protocol?",
+      `"${prot.title}" (${fname}) will be deleted from your protocols folder.`,
+      async () => {
+        await api(`/api/protocols/${encodeURIComponent(prot.slug)}`, { method: "DELETE" });
+        if (state.subProtocol?.slug === prot.slug) {
+          state.subProtocol = null;
+          state.currentRun = null;
+        }
+        toast("Protocol removed");
+        await loadAll();
+      }
+    );
+  }
+
   function renderProtocolsGallery(canvas) {
     const q = state.query.toLowerCase();
     const list = state.protocols.filter(
@@ -1686,7 +1704,7 @@
       <div class="page-hdr">
         <div>
           <h1>Protocols</h1>
-          <p>Plain Markdown SOPs in <code>protocols/*.md</code> with live timers and master-mix scaling</p>
+          <p>Plain Markdown &amp; HTML SOPs with live timers and master-mix scaling</p>
         </div>
       </div>
 
@@ -1703,6 +1721,9 @@
                     <div class="row-title">${esc(p.title)}</div>
                     <div class="row-sub">${esc(p.category)}  ·  v${esc(p.version)}  ·  ${p.step_count} steps${p.calculator_count ? `  ·  ${p.calculator_count} master mix` : ""}</div>
                   </div>
+                  <div class="row-actions">
+                    <button type="button" class="mini-btn" data-del-sop="${esc(p.slug)}" title="Remove protocol"><svg class="icon"><use href="#i-trash" /></svg></button>
+                  </div>
                   <svg class="icon" style="color:var(--mute)"><use href="#i-chevron" /></svg>
                 </div>`
                 )
@@ -1710,6 +1731,14 @@
             </div>`
       }
     `;
+
+    canvas.querySelectorAll("[data-del-sop]").forEach((btn) =>
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const prot = state.protocols.find((x) => x.slug === btn.dataset.delSop);
+        confirmRemoveProtocol(prot);
+      })
+    );
 
     canvas.querySelectorAll("[data-open-sop]").forEach((row) =>
       row.addEventListener("click", () => loadProtocolDetail(row.dataset.openSop, true))
@@ -1728,10 +1757,14 @@
             <h1>${esc(p.title)}</h1>
             <p>Interactive HTML Protocol · <code>${esc(p.filename || `${p.slug}.html`)}</code></p>
           </div>
-          <a class="ghost-btn" href="${rawUrl}" target="_blank" rel="noopener" style="text-decoration:none">Open Full Tab ↗</a>
+          <div style="display:flex;gap:8px;align-items:center">
+            <a class="ghost-btn" href="${rawUrl}" target="_blank" rel="noopener" style="text-decoration:none">Open Full Tab ↗</a>
+            <button type="button" class="ghost-btn danger-text" id="btn-sop-remove">Remove</button>
+          </div>
         </div>
         <iframe class="report-frame" src="${rawUrl}" title="${esc(p.title)}"></iframe>
       `;
+      canvas.querySelector("#btn-sop-remove").addEventListener("click", () => confirmRemoveProtocol(p));
       return;
     }
 
@@ -1851,9 +1884,12 @@
       <div class="page-hdr">
         <div>
           <h1>${esc(p.title)}</h1>
-          <p>${esc(p.category)} · v${esc(p.version)} · <code>${esc(p.slug)}.md</code></p>
+          <p>${esc(p.category)} · v${esc(p.version)} · <code>${esc(p.filename || `${p.slug}.md`)}</code></p>
         </div>
-        <button type="button" class="ghost-btn" id="btn-sop-edit">Edit Markdown</button>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button type="button" class="ghost-btn" id="btn-sop-edit">Edit Markdown</button>
+          <button type="button" class="ghost-btn danger-text" id="btn-sop-remove">Remove</button>
+        </div>
       </div>
 
       ${
@@ -1893,6 +1929,7 @@
     `;
 
     canvas.querySelector("#btn-sop-edit").addEventListener("click", () => openProtocolEditorSheet(p));
+    canvas.querySelector("#btn-sop-remove").addEventListener("click", () => confirmRemoveProtocol(p));
 
     const pcrInp = canvas.querySelector("#inp-pcr-ng");
     if (pcrInp) {
@@ -2689,19 +2726,13 @@
           <textarea id="sp-raw" rows="16" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px">${esc(tpl)}</textarea>
         </label>
         <div class="modal-btns">
-          ${existing && existing.slug !== "_example_sop" ? `<button type="button" class="ghost-btn danger-text" id="sp-del" style="margin-right:auto">Delete</button>` : ""}
+          ${existing ? `<button type="button" class="ghost-btn danger-text" id="sp-del" style="margin-right:auto">Delete</button>` : ""}
           <button type="submit" class="primary-btn">Save</button>
         </div>
       </form>
     `, (root) => {
       if (existing && root.querySelector("#sp-del")) {
-        root.querySelector("#sp-del").addEventListener("click", () => {
-          openConfirmSheet(`Delete ${existing.slug}.md?`, "This deletes the Markdown file from protocols/.", async () => {
-            await api(`/api/protocols/${encodeURIComponent(existing.slug)}`, { method: "DELETE" });
-            state.subProtocol = null;
-            await loadAll();
-          });
-        });
+        root.querySelector("#sp-del").addEventListener("click", () => confirmRemoveProtocol(existing));
       }
       root.querySelector("#f-sop").addEventListener("submit", async (e) => {
         e.preventDefault();

@@ -286,6 +286,17 @@ def test_protocol_parser_bench_run_and_update_status(isolated_env):
     assert "app_version" in upd
     assert "shell_version" in upd
 
+    # Removing HTML (with spaces), custom Markdown, and starter _example_sop protocols permanently deletes them
+    active_run = client.post("/api/runs", json={"protocol_slug": "pcr_sop", "sample_count": 4}).json()
+    assert active_run["status"] == "active"
+    assert client.delete(f"/api/protocols/{html_sop['slug']}").status_code == 200
+    assert client.delete("/api/protocols/pcr_sop").status_code == 200
+    assert client.delete("/api/protocols/_example_sop").status_code == 200
+    assert client.delete("/api/protocols/_example_sop").status_code == 404
+    assert client.get("/api/protocols").json() == []
+    assert client.get("/api/runs?active_only=true").json() == []
+    assert client.get("/api/tasks?scope=today").json()[0]["protocol_slug"] == ""
+
 
 def test_pwa_mac_and_windows_applet_endpoints(isolated_env):
     client, _, _ = isolated_env
