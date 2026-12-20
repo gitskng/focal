@@ -79,6 +79,7 @@ def test_zero_leak_before_login_and_registration_lock(isolated_env):
     assert client.get("/api/projects").status_code == 401
     assert client.get("/api/briefing").status_code == 401
     assert client.get("/api/protocols").status_code == 401
+    assert client.get("/api/events").status_code == 401
     assert client.get("/api/calendar.ics").status_code == 401
 
     # First account succeeds and locks public registration
@@ -116,8 +117,9 @@ def test_zero_leak_before_login_and_registration_lock(isolated_env):
     assert tbl["unique_cases"] == 2
     assert "block_id" not in tbl["columns"]
     client.post("/api/tasks", json={"title": "Alice private bench step"})
+    client.post("/api/events", json={"title": "Alice private leave", "start_date": "2026-12-24", "end_date": "2026-12-26"})
 
-    # Sign out Alice -> log in as Bob -> Bob sees zero of Alice's projects or tasks
+    # Sign out Alice -> log in as Bob -> Bob sees zero of Alice's projects, tasks, or blocked events
     client.post("/api/auth/logout")
     assert client.get("/api/projects").status_code == 401
 
@@ -125,6 +127,7 @@ def test_zero_leak_before_login_and_registration_lock(isolated_env):
     assert r_login_bob.status_code == 200
     assert client.get("/api/projects").json() == []
     assert client.get("/api/tasks?scope=all").json() == []
+    assert client.get("/api/events").json() == []
 
     # Restricted path guard remains active
     with pytest.raises(PermissionError):
@@ -219,13 +222,25 @@ def test_experiments_rollover_and_private_ics_token(isolated_env):
     assert past_task["rolled_over"] is True
     assert client.get("/api/briefing").json()["rolled_over_count"] >= 1
 
-    # Private .ics token works without browser session cookie
+    # Blocked date range validation, briefing surface, update, and .ics export
+    bad_ev = client.post("/api/events", json={"title": "Invalid Range", "start_date": "2026-12-25", "end_date": "2026-12-20"})
+    assert bad_ev.status_code == 400
+    ev = client.post(
+        "/api/events",
+        json={"title": "Symposium Trip", "start_date": today, "end_date": today, "category": "conference"},
+    ).json()
+    assert client.get("/api/briefing").json()["today_events"][0]["title"] == "Symposium Trip"
+    ev_upd = client.patch(f"/api/events/{ev['id']}", json={"notes": "Booth 12"}).json()
+    assert ev_upd["notes"] == "Booth 12"
+
+    # Private .ics token works without browser session cookie and includes blocked dates
     ics_tok = admin["ics_token"]
     client.cookies.clear()
     assert client.get("/api/calendar.ics").status_code == 401
     ics_resp = client.get(f"/api/calendar.ics?token={ics_tok}")
     assert ics_resp.status_code == 200
     assert "Batch B09 LCM" in ics_resp.text
+    assert "Blocked: Symposium Trip" in ics_resp.text
 
 
 def test_protocol_parser_bench_run_and_update_status(isolated_env):

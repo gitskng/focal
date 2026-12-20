@@ -16,6 +16,7 @@ LCM_STATUSES = ("need", "queued", "redo", "hold", "dissected", "qc_passed", "seq
 NEED_STATUSES = ("need", "queued", "redo")
 HAVE_STATUSES = ("dissected", "qc_passed", "sequenced")
 TASK_STATUSES = ("planned", "in_progress", "done", "skipped")
+EVENT_CATEGORIES = ("event", "leave", "conference", "maintenance", "holiday")
 
 _CURRENT_USER: ContextVar[dict[str, Any] | None] = ContextVar("focal_current_user", default=None)
 
@@ -221,7 +222,18 @@ CREATE TABLE IF NOT EXISTS protocol_runs (
     completed_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS blocked_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'event',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_date_status ON tasks(scheduled_date, status);
+CREATE INDEX IF NOT EXISTS idx_blocked_events_dates ON blocked_events(start_date, end_date);
 CREATE INDEX IF NOT EXISTS idx_lcm_blocks_project ON lcm_blocks(project_slug);
 CREATE INDEX IF NOT EXISTS idx_lcm_targets_status ON lcm_targets(status);
 """
@@ -1016,6 +1028,100 @@ def delete_task(task_id: int) -> None:
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
 
 
+# --- Blocked Dates / Events ---
+
+
+def create_event(
+    title: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    category: str = "event",
+    notes: str = "",
+) -> dict[str, Any]:
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("Event title is required")
+    sdate = date.fromisoformat(start_date or today_iso()).isoformat()
+    edate = date.fromisoformat(end_date or sdate).isoformat()
+    if edate < sdate:
+        raise ValueError("End date cannot be earlier than start date")
+    cat = (category or "event").strip().lower()
+    if cat not in EVENT_CATEGORIES:
+        raise ValueError(f"Invalid event category: {cat}")
+    with connect() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO blocked_events (title, start_date, end_date, category, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (clean_title, sdate, edate, cat, notes.strip(), now_iso()),
+        )
+        eid = int(cur.lastrowid)
+        row = conn.execute("SELECT * FROM blocked_events WHERE id = ?", (eid,)).fetchone()
+        return dict(row)
+
+
+def list_events() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM blocked_events ORDER BY start_date ASC, end_date ASC, id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_event(event_id: int) -> dict[str, Any] | None:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM blocked_events WHERE id = ?", (event_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def update_event(event_id: int, fields: dict[str, Any]) -> dict[str, Any]:
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM blocked_events WHERE id = ?", (event_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Unknown event: {event_id}")
+        updates: dict[str, Any] = {}
+        if "title" in fields and fields["title"] is not None:
+            val = str(fields["title"]).strip()
+            if not val:
+                raise ValueError("Event title cannot be empty")
+            updates["title"] = val
+        if "notes" in fields and fields["notes"] is not None:
+            updates["notes"] = str(fields["notes"]).strip()
+        if "category" in fields and fields["category"]:
+            cat = str(fields["category"]).strip().lower()
+            if cat not in EVENT_CATEGORIES:
+                raise ValueError(f"Invalid event category: {cat}")
+            updates["category"] = cat
+        new_start = (
+            date.fromisoformat(str(fields["start_date"])).isoformat()
+            if fields.get("start_date")
+            else row["start_date"]
+        )
+        new_end = (
+            date.fromisoformat(str(fields["end_date"])).isoformat()
+            if fields.get("end_date")
+            else row["end_date"]
+        )
+        if new_end < new_start:
+            raise ValueError("End date cannot be earlier than start date")
+        if "start_date" in fields and fields["start_date"]:
+            updates["start_date"] = new_start
+        if "end_date" in fields and fields["end_date"]:
+            updates["end_date"] = new_end
+        if updates:
+            set_clause = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(f"UPDATE blocked_events SET {set_clause} WHERE id = ?", (*updates.values(), event_id))
+    ev = get_event(event_id)
+    assert ev is not None
+    return ev
+
+
+def delete_event(event_id: int) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM blocked_events WHERE id = ?", (event_id,))
+
+
 # --- Protocol Runs ---
 
 
@@ -1155,10 +1261,13 @@ def get_briefing() -> dict[str, Any]:
                 """
             ).fetchone()
         )
+    today = today_iso()
     active_runs = list_protocol_runs(active_only=True)
+    today_events = [e for e in list_events() if e["start_date"] <= today <= e["end_date"]]
     return {
-        "date": today_iso(),
+        "date": today,
         "today_tasks": today_tasks,
+        "today_events": today_events,
         "rolled_over_count": sum(1 for t in today_tasks if t["rolled_over"]),
         "blockers": blockers,
         "lcm_counts": counts,

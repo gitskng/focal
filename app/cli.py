@@ -24,6 +24,11 @@ def cmd_brief(args: argparse.Namespace) -> None:
         _print_json(b)
         return
     print(f"=== Focal Briefing ({b['date']}) ===")
+    if b.get("today_events"):
+        print(f"\n[Blocked Dates Today] ({len(b['today_events'])})")
+        for ev in b["today_events"]:
+            span = ev["start_date"] if ev["start_date"] == ev["end_date"] else f"{ev['start_date']}..{ev['end_date']}"
+            print(f"  * [{ev['category'].upper()}] {ev['title']} ({span})")
     print(f"\n[Today's Bench Agenda] ({len(b['today_tasks'])} items, {b['rolled_over_count']} rolled over)")
     if not b["today_tasks"]:
         print("  (Nothing scheduled for today)")
@@ -148,6 +153,33 @@ def cmd_task(args: argparse.Namespace) -> None:
     elif args.subcmd == "status":
         t = db.update_task(args.id, {"status": args.status})
         print(f"Task #{t['id']} status -> {t['status']}")
+
+
+def cmd_event(args: argparse.Namespace) -> None:
+    db.init_db()
+    if args.subcmd == "list":
+        evs = db.list_events()
+        if args.json:
+            _print_json(evs)
+            return
+        for ev in evs:
+            span = ev["start_date"] if ev["start_date"] == ev["end_date"] else f"{ev['start_date']} -> {ev['end_date']}"
+            note = f" :: {ev['notes']}" if ev["notes"] else ""
+            print(f"#{ev['id']} [{ev['category']}] {span} — {ev['title']}{note}")
+    elif args.subcmd == "add":
+        s = db.today_iso() if args.start in (None, "", "today") else args.start
+        e = s if args.end in (None, "") else (db.today_iso() if args.end == "today" else args.end)
+        ev = db.create_event(
+            title=args.title,
+            start_date=s,
+            end_date=e,
+            category=args.category,
+            notes=args.notes or "",
+        )
+        print(f"Blocked #{ev['id']} ({ev['start_date']} -> {ev['end_date']}): {ev['title']}")
+    elif args.subcmd == "rm":
+        db.delete_event(args.id)
+        print(f"Removed blocked event #{args.id}.")
 
 
 def cmd_exp(args: argparse.Namespace) -> None:
@@ -377,6 +409,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ts.add_argument("id", type=int)
     p_ts.add_argument("status", choices=list(db.TASK_STATUSES))
     p_task.set_defaults(func=cmd_task)
+
+    p_ev = sub.add_parser("event", help="List, add, or remove blocked-out dates and events")
+    ev_sub = p_ev.add_subparsers(dest="subcmd", required=True)
+    p_evl = ev_sub.add_parser("list")
+    p_evl.add_argument("--json", action="store_true")
+    p_eva = ev_sub.add_parser("add")
+    p_eva.add_argument("title")
+    p_eva.add_argument("--start", default="today")
+    p_eva.add_argument("--end")
+    p_eva.add_argument("--category", choices=list(db.EVENT_CATEGORIES), default="event")
+    p_eva.add_argument("--notes")
+    p_evr = ev_sub.add_parser("rm")
+    p_evr.add_argument("id", type=int)
+    p_ev.set_defaults(func=cmd_event)
 
     p_exp = sub.add_parser("exp", help="List templates or stamp a multi-day experiment")
     exp_sub = p_exp.add_subparsers(dest="subcmd", required=True)

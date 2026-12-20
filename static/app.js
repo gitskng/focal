@@ -12,6 +12,13 @@
     sequenced: { label: "Sequenced", cls: "st-sequenced" },
   };
   const QUICK_CYCLE = ["need", "queued", "dissected", "qc_passed", "sequenced"];
+  const EVENT_CAT_META = {
+    event: { label: "Event", chip: "rose" },
+    leave: { label: "Leave / Out", chip: "rose" },
+    conference: { label: "Conference", chip: "purple" },
+    maintenance: { label: "Maintenance", chip: "amber" },
+    holiday: { label: "Holiday", chip: "rose" },
+  };
 
   const nowDate = new Date();
   const state = {
@@ -36,6 +43,7 @@
     experiments: [],
     tasks: [],
     allTasks: [],
+    events: [],
     lcm: { compartments: [], blocks: [], summary: {} },
     protocols: [],
     protocolRuns: [],
@@ -73,6 +81,17 @@
     } catch (_) {
       return iso;
     }
+  }
+
+  function eventsOnDate(iso) {
+    if (!iso) return [];
+    return state.events.filter((ev) => ev.start_date <= iso && iso <= ev.end_date);
+  }
+
+  function fmtEventRange(ev) {
+    return ev.start_date === ev.end_date
+      ? niceDate(ev.start_date)
+      : `${niceDate(ev.start_date)} – ${niceDate(ev.end_date)}`;
   }
 
   let toastT = null;
@@ -282,13 +301,14 @@
   }
 
   async function loadAll() {
-    const [briefing, projects, templates, experiments, tasks, allTasks, protocols] = await Promise.all([
+    const [briefing, projects, templates, experiments, tasks, allTasks, events, protocols] = await Promise.all([
       api("/api/briefing"),
       api(`/api/projects?include_archived=${state.showArchived}`),
       api("/api/templates"),
       api("/api/experiments"),
       api(`/api/tasks?scope=${state.taskScope}`),
       api("/api/tasks?scope=all"),
+      api("/api/events"),
       api("/api/protocols"),
     ]);
     state.briefing = briefing;
@@ -297,6 +317,7 @@
     state.experiments = experiments;
     state.tasks = tasks;
     state.allTasks = allTasks;
+    state.events = events;
     state.protocols = protocols;
 
     await loadLcm();
@@ -524,6 +545,26 @@
       </div>
 
       ${
+        b.today_events?.length
+          ? `<div class="list-rows">
+              ${b.today_events
+                .map((ev) => {
+                  const cm = EVENT_CAT_META[ev.category] || EVENT_CAT_META.event;
+                  return `
+                  <div class="list-row" style="cursor:pointer" data-edit-ev="${ev.id}">
+                    <span class="chip ${cm.chip}">⊘ ${esc(cm.label)}</span>
+                    <div class="row-main">
+                      <div class="row-title">Blocked today: ${esc(ev.title)}</div>
+                      <div class="row-sub">${esc(fmtEventRange(ev))}${ev.notes ? `  ·  ${esc(ev.notes)}` : ""}</div>
+                    </div>
+                  </div>`;
+                })
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      ${
         b.active_runs.length
           ? `<div>
               <div class="section-hdr">
@@ -658,22 +699,30 @@
       const iso = `${cellDate.getFullYear()}-${String(cellDate.getMonth() + 1).padStart(2, "0")}-${String(cellDate.getDate()).padStart(2, "0")}`;
       const outside = cellDate.getMonth() !== m;
       const isToday = iso === todayDate;
+      const dayEvents = eventsOnDate(iso);
       const dayTasks = byDate.get(iso) || [];
-      const shown = dayTasks.slice(0, 3);
-      const extra = dayTasks.length - shown.length;
+      const pills = [
+        ...dayEvents.map(
+          (ev) =>
+            `<div class="cal-pill blocked cat-${esc(ev.category)}" title="Blocked: ${esc(ev.title)} (${esc(fmtEventRange(ev))})">⊘ ${esc(ev.title)}</div>`
+        ),
+        ...dayTasks.map(
+          (t) =>
+            `<div class="cal-pill ${t.status === "done" ? "done" : ""}" title="${esc(t.title)}">${t.start_time ? `${esc(t.start_time)} ` : ""}${esc(t.title)}</div>`
+        ),
+      ];
+      const shown = pills.slice(0, 3);
+      const extra = pills.length - shown.length;
 
       cellsHtml += `
-        <div class="cal-cell ${outside ? "outside" : ""} ${isToday ? "is-today" : ""}" data-cal-date="${iso}">
+        <div class="cal-cell ${outside ? "outside" : ""} ${isToday ? "is-today" : ""} ${dayEvents.length ? "is-blocked" : ""}" data-cal-date="${iso}">
           <span class="cal-day-num">${cellDate.getDate()}</span>
-          ${shown
-            .map(
-              (t) =>
-                `<div class="cal-pill ${t.status === "done" ? "done" : ""}" title="${esc(t.title)}">${t.start_time ? `${esc(t.start_time)} ` : ""}${esc(t.title)}</div>`
-            )
-            .join("")}
+          ${shown.join("")}
           ${extra > 0 ? `<div class="cal-more">+${extra} more</div>` : ""}
         </div>`;
     }
+
+    const upcomingEvents = state.events.filter((ev) => ev.end_date >= todayDate);
 
     return `
       <div>
@@ -681,10 +730,13 @@
           <h2>Calendar</h2>
           <span class="section-cnt">${esc(monthTitle)}</span>
           <div class="spacer"></div>
-          <div style="display:flex;gap:4px">
-            <button type="button" class="ghost-btn" data-cal-nav="prev" style="padding:4px 10px;min-height:28px">&lsaquo;</button>
-            <button type="button" class="ghost-btn" data-cal-nav="today" style="padding:4px 10px;min-height:28px">Today</button>
-            <button type="button" class="ghost-btn" data-cal-nav="next" style="padding:4px 10px;min-height:28px">&rsaquo;</button>
+          <div style="display:flex;gap:6px;align-items:center">
+            <button type="button" class="ghost-btn" id="btn-block-dates" style="padding:4px 10px;min-height:28px">+ Block Dates</button>
+            <div style="display:flex;gap:4px">
+              <button type="button" class="ghost-btn" data-cal-nav="prev" style="padding:4px 10px;min-height:28px">&lsaquo;</button>
+              <button type="button" class="ghost-btn" data-cal-nav="today" style="padding:4px 10px;min-height:28px">Today</button>
+              <button type="button" class="ghost-btn" data-cal-nav="next" style="padding:4px 10px;min-height:28px">&rsaquo;</button>
+            </div>
           </div>
         </div>
         <div class="cal-card" style="margin-top:10px">
@@ -693,10 +745,51 @@
           </div>
           <div class="cal-grid">${cellsHtml}</div>
         </div>
+        ${
+          upcomingEvents.length
+            ? `<div class="list-rows" style="margin-top:8px">
+                ${upcomingEvents
+                  .map((ev) => {
+                    const cm = EVENT_CAT_META[ev.category] || EVENT_CAT_META.event;
+                    return `
+                    <div class="list-row" data-ev-row="${ev.id}">
+                      <span class="chip ${cm.chip}">⊘ ${esc(cm.label)}</span>
+                      <div class="row-main">
+                        <div class="row-title">${esc(ev.title)}</div>
+                        <div class="row-sub">${esc(fmtEventRange(ev))}${ev.notes ? `  ·  ${esc(ev.notes)}` : ""}</div>
+                      </div>
+                      <div class="row-actions">
+                        <button type="button" class="mini-btn" data-ev-edit="${ev.id}" title="Edit blocked dates"><svg class="icon"><use href="#i-edit" /></svg></button>
+                        <button type="button" class="mini-btn" data-ev-del="${ev.id}" title="Unblock"><svg class="icon"><use href="#i-trash" /></svg></button>
+                      </div>
+                    </div>`;
+                  })
+                  .join("")}
+              </div>`
+            : ""
+        }
       </div>`;
   }
 
   function bindMonthlyCalendar(canvas) {
+    const blkBtn = canvas.querySelector("#btn-block-dates");
+    if (blkBtn) blkBtn.addEventListener("click", () => openEventSheet());
+
+    canvas.querySelectorAll("[data-edit-ev], [data-ev-edit]").forEach((el) =>
+      el.addEventListener("click", () => {
+        const eid = Number(el.dataset.editEv || el.dataset.evEdit);
+        const ev = state.events.find((x) => x.id === eid);
+        if (ev) openEventSheet(ev);
+      })
+    );
+    canvas.querySelectorAll("[data-ev-del]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        await api(`/api/events/${btn.dataset.evDel}`, { method: "DELETE" });
+        toast("Blocked dates removed");
+        await loadAll();
+      })
+    );
+
     canvas.querySelectorAll("[data-cal-nav]").forEach((btn) =>
       btn.addEventListener("click", () => {
         const act = btn.dataset.calNav;
@@ -724,12 +817,34 @@
     canvas.querySelectorAll("[data-cal-date]").forEach((cell) =>
       cell.addEventListener("click", () => {
         const iso = cell.dataset.calDate;
+        const dayEvents = eventsOnDate(iso);
         const dayTasks = state.allTasks.filter((t) => t.scheduled_date === iso);
         openSheet(
           niceDate(iso),
           `${
+            dayEvents.length
+              ? `<div class="list-rows">
+                  ${dayEvents
+                    .map((ev) => {
+                      const cm = EVENT_CAT_META[ev.category] || EVENT_CAT_META.event;
+                      return `
+                      <div class="list-row">
+                        <span class="chip ${cm.chip}">⊘ ${esc(cm.label)}</span>
+                        <div class="row-main">
+                          <div class="row-title">${esc(ev.title)}</div>
+                          <div class="row-sub">${esc(fmtEventRange(ev))}${ev.notes ? ` · ${esc(ev.notes)}` : ""}</div>
+                        </div>
+                        <button type="button" class="mini-btn" data-day-ev-edit="${ev.id}" title="Edit"><svg class="icon"><use href="#i-edit" /></svg></button>
+                        <button type="button" class="mini-btn" data-day-ev-del="${ev.id}" title="Unblock"><svg class="icon"><use href="#i-trash" /></svg></button>
+                      </div>`;
+                    })
+                    .join("")}
+                </div>`
+              : ""
+          }
+          ${
             !dayTasks.length
-              ? `<p>No tasks scheduled on ${esc(iso)}.</p>`
+              ? `<p>${dayEvents.length ? "No bench tasks scheduled on this blocked date." : `No tasks scheduled on ${esc(iso)}.`}</p>`
               : `<div class="list-rows">
                   ${dayTasks
                     .map(
@@ -746,9 +861,29 @@
                 </div>`
           }
           <div class="modal-btns">
+            <button type="button" class="ghost-btn" id="cal-block-here" style="margin-right:auto">⊘ Block Dates…</button>
             <button type="button" class="primary-btn" id="cal-add-here">+ New Task on ${esc(iso)}</button>
           </div>`,
           (root) => {
+            root.querySelectorAll("[data-day-ev-edit]").forEach((btn) =>
+              btn.addEventListener("click", () => {
+                const ev = state.events.find((x) => x.id === Number(btn.dataset.dayEvEdit));
+                closeSheet();
+                if (ev) openEventSheet(ev);
+              })
+            );
+            root.querySelectorAll("[data-day-ev-del]").forEach((btn) =>
+              btn.addEventListener("click", async () => {
+                await api(`/api/events/${btn.dataset.dayEvDel}`, { method: "DELETE" });
+                closeSheet();
+                toast("Blocked dates removed");
+                await loadAll();
+              })
+            );
+            root.querySelector("#cal-block-here").addEventListener("click", () => {
+              closeSheet();
+              openEventSheet(null, iso);
+            });
             root.querySelectorAll("[data-day-chk]").forEach((chk) =>
               chk.addEventListener("change", async () => {
                 await api(`/api/tasks/${chk.dataset.dayChk}`, {
@@ -786,6 +921,7 @@
     if (t.experiment_title) subParts.push(t.experiment_title);
     if (t.rolled_over) subParts.push(`Carried over from ${t.scheduled_date}`);
 
+    const conflicts = t.status !== "done" && t.status !== "skipped" ? eventsOnDate(t.scheduled_date) : [];
     return `
       <div class="list-row ${t.status === "done" ? "done" : ""}" data-tid="${t.id}">
         <input type="checkbox" class="row-check" data-tact="toggle" ${t.status === "done" ? "checked" : ""} />
@@ -793,6 +929,7 @@
           <div class="row-title">${esc(t.title)}</div>
           <div class="row-sub">${esc(subParts.join("  ·  "))}</div>
         </div>
+        ${conflicts.length ? `<span class="chip rose" title="Blocked: ${esc(conflicts.map((c) => c.title).join(", "))}">⊘ Blocked</span>` : ""}
         ${t.rolled_over ? `<span class="chip amber">Carried over</span>` : ""}
         <div class="row-actions">
           ${t.protocol_slug ? `<button type="button" class="ghost-btn" data-tact="sop" data-sop="${esc(t.protocol_slug)}">Open SOP</button>` : ""}
@@ -890,14 +1027,18 @@
                     <div class="list-rows" style="border-top:1px solid var(--line);padding-top:8px">
                       ${e.tasks
                         .map(
-                          (t) => `
+                          (t) => {
+                            const tConf = t.status !== "done" && t.status !== "skipped" ? eventsOnDate(t.scheduled_date) : [];
+                            return `
                         <div class="list-row ${t.status === "done" ? "done" : ""}" data-etask="${t.id}">
                           <input type="checkbox" class="row-check" ${t.status === "done" ? "checked" : ""} />
                           <div class="row-main">
                             <div class="row-title">${esc(t.title)}</div>
                             <div class="row-sub">${esc(niceDate(t.scheduled_date))}${t.start_time ? ` · ${esc(t.start_time)}` : ""} · ${t.duration_min}m</div>
                           </div>
-                        </div>`
+                          ${tConf.length ? `<span class="chip rose" title="Blocked: ${esc(tConf.map((c) => c.title).join(", "))}">⊘ ${esc(tConf[0].title)}</span>` : ""}
+                        </div>`;
+                          }
                         )
                         .join("")}
                     </div>
@@ -1904,6 +2045,7 @@
           <label class="field">Duration (min) <input type="number" id="tk-dur" min="5" step="5" value="${t.duration_min}" /></label>
           <label class="field">Project <select id="tk-proj">${projOpts}</select></label>
         </div>
+        <div id="tk-conflict" class="conflict-banner" hidden></div>
         <label class="field">Linked Protocol <select id="tk-sop">${sopOpts}</select></label>
         <label class="field">Notes <input type="text" id="tk-notes" value="${esc(t.notes || "")}" placeholder="Optional note" /></label>
         <div class="modal-btns">
@@ -1912,6 +2054,20 @@
         </div>
       </form>
     `, (root) => {
+      const dateIn = root.querySelector("#tk-date");
+      const confBox = root.querySelector("#tk-conflict");
+      const checkTaskConflict = () => {
+        const hits = eventsOnDate(dateIn.value);
+        if (hits.length) {
+          confBox.hidden = false;
+          confBox.textContent = `⊘ Blocked date: ${hits.map((h) => `${h.title} (${fmtEventRange(h)})`).join(", ")}`;
+        } else {
+          confBox.hidden = true;
+        }
+      };
+      dateIn.addEventListener("change", checkTaskConflict);
+      checkTaskConflict();
+
       root.querySelector("#tk-cancel").addEventListener("click", closeSheet);
       root.querySelector("#f-task").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -1967,14 +2123,24 @@
         if (!tpl) return;
         if (!inpT.value) inpT.value = tpl.name;
         const base = new Date(`${inpD.value}T00:00:00`);
-        root.querySelector("#st-preview").innerHTML = tpl.steps
+        let conflictCount = 0;
+        const rowsHtml = tpl.steps
           .map((s) => {
             const d = new Date(base);
             d.setDate(d.getDate() + Number(s.day_offset || 0));
-            const iso = isNaN(d) ? "" : d.toISOString().slice(0, 10);
-            return `<div class="row-sub" style="padding:3px 0"><strong>Day +${s.day_offset} (${esc(iso)})</strong> — ${esc(s.title)}</div>`;
+            const iso = isNaN(d) ? "" : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+            const hits = eventsOnDate(iso);
+            if (hits.length) conflictCount += 1;
+            const badge = hits.length
+              ? ` <span class="chip rose" style="margin-left:6px">⊘ ${esc(hits.map((h) => h.title).join(", "))}</span>`
+              : "";
+            return `<div class="row-sub" style="padding:3px 0"><strong>Day +${s.day_offset} (${esc(iso)})</strong> — ${esc(s.title)}${badge}</div>`;
           })
           .join("");
+        root.querySelector("#st-preview").innerHTML =
+          (conflictCount
+            ? `<div class="conflict-banner" style="margin-bottom:6px">⊘ ${conflictCount} step${conflictCount > 1 ? "s overlap" : " overlaps"} blocked dates — consider shifting Day 0.</div>`
+            : "") + rowsHtml;
       };
       sel.addEventListener("change", () => { inpT.value = ""; upd(); });
       inpD.addEventListener("change", upd);
@@ -1995,6 +2161,73 @@
         });
         closeSheet();
         toast("Experiment scheduled");
+        await loadAll();
+      });
+    });
+  }
+
+  function openEventSheet(existing = null, presetDate = "") {
+    const isEdit = Boolean(existing && existing.id);
+    const defDate = presetDate || todayIso();
+    const ev = existing || {
+      title: "",
+      start_date: defDate,
+      end_date: defDate,
+      category: "event",
+      notes: "",
+    };
+    const catOpts = Object.entries(EVENT_CAT_META)
+      .map(([k, m]) => `<option value="${k}" ${ev.category === k ? "selected" : ""}>${esc(m.label)}</option>`)
+      .join("");
+
+    openSheet(isEdit ? "Edit Blocked Dates" : "Block Out Dates", `
+      <form id="f-event" class="modal-body">
+        <label class="field">Event / Reason
+          <input type="text" id="ev-title" value="${esc(ev.title)}" placeholder="e.g. Conference, Annual Leave, Leica LMD Maintenance" required autofocus />
+        </label>
+        <div class="field-grid">
+          <label class="field">Start Date <input type="date" id="ev-start" value="${esc(ev.start_date)}" required /></label>
+          <label class="field">End Date <input type="date" id="ev-end" value="${esc(ev.end_date)}" required /></label>
+        </div>
+        <label class="field">Category <select id="ev-cat">${catOpts}</select></label>
+        <label class="field">Notes (optional) <input type="text" id="ev-notes" value="${esc(ev.notes || "")}" placeholder="Optional details" /></label>
+        <div class="modal-btns">
+          ${isEdit ? `<button type="button" class="ghost-btn danger-text" id="ev-del" style="margin-right:auto">Unblock</button>` : ""}
+          <button type="button" class="ghost-btn" id="ev-cancel">Cancel</button>
+          <button type="submit" class="primary-btn">${isEdit ? "Save" : "Block Dates"}</button>
+        </div>
+      </form>
+    `, (root) => {
+      const sIn = root.querySelector("#ev-start");
+      const eIn = root.querySelector("#ev-end");
+      sIn.addEventListener("change", () => {
+        if (eIn.value < sIn.value) eIn.value = sIn.value;
+        eIn.min = sIn.value;
+      });
+      eIn.min = sIn.value;
+
+      root.querySelector("#ev-cancel").addEventListener("click", closeSheet);
+      if (isEdit) {
+        root.querySelector("#ev-del").addEventListener("click", async () => {
+          await api(`/api/events/${existing.id}`, { method: "DELETE" });
+          closeSheet();
+          toast("Blocked dates removed");
+          await loadAll();
+        });
+      }
+      root.querySelector("#f-event").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const payload = {
+          title: root.querySelector("#ev-title").value,
+          start_date: sIn.value,
+          end_date: eIn.value,
+          category: root.querySelector("#ev-cat").value,
+          notes: root.querySelector("#ev-notes").value,
+        };
+        if (isEdit) await api(`/api/events/${existing.id}`, { method: "PATCH", body: payload });
+        else await api("/api/events", { method: "POST", body: payload });
+        closeSheet();
+        toast(isEdit ? "Blocked dates updated" : "Dates blocked out");
         await loadAll();
       });
     });

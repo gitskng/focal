@@ -1032,6 +1032,20 @@ code {
   background: var(--field);
 }
 
+.cal-cell.is-blocked {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--error-tint),
+    var(--error-tint) 5px,
+    var(--paper) 5px,
+    var(--paper) 11px
+  );
+}
+
+.cal-cell.is-blocked:hover {
+  background: var(--error-tint);
+}
+
 .cal-cell.outside {
   opacity: 0.42;
 }
@@ -1067,10 +1081,35 @@ code {
   font-weight: 500;
 }
 
+.cal-pill.blocked {
+  background: var(--error-tint);
+  color: var(--error);
+  font-weight: 600;
+}
+
+.cal-pill.blocked.cat-conference {
+  background: var(--purple-tint);
+  color: var(--purple);
+}
+
+.cal-pill.blocked.cat-maintenance {
+  background: var(--amber-tint);
+  color: var(--amber);
+}
+
 .cal-pill.done {
   background: var(--field);
   color: var(--mute);
   text-decoration: line-through;
+}
+
+.conflict-banner {
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: var(--amber-tint);
+  color: var(--amber);
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
 .cal-more {

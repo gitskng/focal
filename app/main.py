@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, markdown_sop, sync
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -31,7 +31,11 @@ def _ics_escape(val: str) -> str:
     )
 
 
-def build_ics(tasks: list[dict[str, Any]], cal_name: str = "Focal") -> str:
+def build_ics(
+    tasks: list[dict[str, Any]],
+    cal_name: str = "Focal",
+    events: list[dict[str, Any]] | None = None,
+) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = [
         "BEGIN:VCALENDAR",
@@ -88,6 +92,23 @@ def build_ics(tasks: list[dict[str, Any]], cal_name: str = "Focal") -> str:
         lines.append(f"SUMMARY:{_ics_escape(summary)}")
         if desc_parts:
             lines.append(f"DESCRIPTION:{_ics_escape(chr(10).join(desc_parts))}")
+        lines.append("STATUS:CONFIRMED")
+        lines.append("END:VEVENT")
+
+    for ev in events or []:
+        ev_start = date.fromisoformat(ev["start_date"])
+        ev_end_excl = date.fromisoformat(ev["end_date"]) + timedelta(days=1)
+        lines.append("BEGIN:VEVENT")
+        lines.append(f"UID:focal-event-{ev['id']}@focal.local")
+        lines.append(f"DTSTAMP:{stamp}")
+        lines.append(f"DTSTART;VALUE=DATE:{ev_start.strftime('%Y%m%d')}")
+        lines.append(f"DTEND;VALUE=DATE:{ev_end_excl.strftime('%Y%m%d')}")
+        lines.append(f"SUMMARY:{_ics_escape('Blocked: ' + ev['title'])}")
+        ev_desc = [f"Category: {ev.get('category') or 'event'}"]
+        if ev.get("notes"):
+            ev_desc.append(ev["notes"])
+        lines.append(f"DESCRIPTION:{_ics_escape(chr(10).join(ev_desc))}")
+        lines.append("TRANSP:OPAQUE")
         lines.append("STATUS:CONFIRMED")
         lines.append("END:VEVENT")
 
@@ -791,11 +812,47 @@ def api_delete_task(task_id: int):
     return {"ok": True}
 
 
+@app.get("/api/events")
+def api_list_events():
+    return db.list_events()
+
+
+@app.post("/api/events")
+async def api_create_event(request: Request):
+    body = await request.json()
+    try:
+        sdate = body.get("start_date") or db.today_iso()
+        return db.create_event(
+            title=str(body.get("title") or ""),
+            start_date=sdate,
+            end_date=body.get("end_date") or sdate,
+            category=str(body.get("category") or "event"),
+            notes=str(body.get("notes") or ""),
+        )
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.patch("/api/events/{event_id}")
+async def api_update_event(event_id: int, request: Request):
+    body = await request.json()
+    try:
+        return db.update_event(event_id, body)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.delete("/api/events/{event_id}")
+def api_delete_event(event_id: int):
+    db.delete_event(event_id)
+    return {"ok": True}
+
+
 @app.get("/api/calendar.ics")
 def api_full_calendar_ics():
     u = db.current_user()
     cname = f"Focal ({u['display_name']})" if u else "Focal"
-    ics_text = build_ics(db.list_tasks(scope="all"), cal_name=cname)
+    ics_text = build_ics(db.list_tasks(scope="all"), cal_name=cname, events=db.list_events())
     return PlainTextResponse(
         content=ics_text,
         media_type="text/calendar; charset=utf-8",
