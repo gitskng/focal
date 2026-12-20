@@ -1,6 +1,6 @@
 <p align="center"><img src="static/icon-192.png" alt="Focal" width="84"></p>
 <h1 align="center">Focal</h1>
-<p align="center"><strong>Self-hosted lab assistant for multi-day experiments, project progress, LCM dissection tracking, and interactive Markdown protocols.</strong><br>
+<p align="center"><strong>Self-hosted lab assistant for multi-day experiments, project progress, RNA-Seq library tracking, and interactive Markdown protocols.</strong><br>
 Access your synced workspace from native macOS and Windows desktop applets or iPhone.</p>
 
 ---
@@ -9,7 +9,7 @@ Access your synced workspace from native macOS and Windows desktop applets or iP
 
 - **Today & Multi-Day Experiment Planner:** Stamp reusable multi-day workflows (`Day 0` $\rightarrow$ `Day +1` $\rightarrow$ `Day +2`) onto calendar dates, automatically carry over unfinished bench steps, and subscribe via live one-way `.ics` feeds in Apple Calendar, Google Calendar, or Outlook.
 - **Workspace Project Progress:** Syncs top-level `README.md` summaries and dated `CHANGELOG.md` entries across project directories (strictly ignoring any `restricted/` subfolders), paired with per-project milestones, blockers, next actions, and sample cohort funnels.
-- **LCM Dissection Matrix:** Block $\times$ compartment grid tracking what is needed, queued for the next microscope session, or already captured/QC'd/sequenced—with cap/tube IDs, batch grouping, RIN/Qubit metrics, and smart CSV import/export.
+- **RNA-Seq Library Tracker (LCM & BULK):** Track FFPE laser-capture microdissection (`LCM`) and pre-isolated RNA (`BULK`) cDNA libraries across projects and cohorts—ordered naturally by block ID with color-highlighted tissue compartments, TapeStation/qPCR QC metrics, pooling dates, sequencing read depths, and `.xlsx`/`.csv` import/export.
 - **Interactive Markdown Protocols:** Plain `.md` SOPs where `- [ ]` steps with durations (`15 min`, `30 sec`, `1 hr`) render interactive checkboxes + live countdown timers, and reagent tables with a `1x (µL)` column become live $N$-sample master-mix calculators.
 - **Account Sync & Privacy:** Unauthenticated visitors see only a Sign-In screen. Public registration locks automatically after the first administrator account is created, and each account has physically isolated SQLite and protocol storage synced across all signed-in devices.
 - **One-Click In-App Updates:** Pull the latest commits from GitHub and reload the background service—or update the native Mac/Windows desktop wrapper in place—directly from the **Update** button inside the app.
@@ -74,7 +74,8 @@ focal brief [--json]
 focal sync
 focal project list
 focal task add "Section FFPE batch B01" --date today --time 09:30
-focal lcm set Cohort_A BLK_0101 EPITHELIAL --status queued --assay RNA
+focal rnaseq list --type LCM --project Unknown_Primary
+focal rnaseq import raw_library_prep_summary.xlsx
 focal update
 ```
 

@@ -5,16 +5,23 @@ import html
 import io
 import json
 import re
-from collections import Counter
-from datetime import datetime
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .db import (
     LCM_STATUSES,
+    RNASEQ_STATUSES,
+    RNASEQ_TYPES,
+    _clean_opt_float,
+    _clean_opt_int,
     connect,
     get_lcm_matrix,
     get_paths,
+    get_rnaseq_view,
     list_projects,
     now_iso,
     upsert_lcm_block,
@@ -868,4 +875,538 @@ def export_lcm_csv(
                     t["notes"] or b["notes"],
                 ]
             )
+    return buf.getvalue()
+
+
+# --- RNA-Seq Library Workbook (.xlsx / .csv) Import & Export ---
+
+RNASEQ_PROJECT_CODE_MAP: dict[str, tuple[str, str]] = {
+    "HNSCCUP": ("Unknown_Primary", "HNSCCUP"),
+    "TONSIL": ("Unknown_Primary", "TONSIL"),
+    "IP": ("Inverted_Papilloma", ""),
+    "LPS": ("Liposarcoma", ""),
+    "NP": ("Nasal_Polyp", ""),
+    "NPC_1": ("Sequencing_First", ""),
+    "SNUC": ("Sinonasal_Malignancies", ""),
+}
+
+
+def parse_xlsx_bytes(data: bytes) -> list[dict[str, str]]:
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            sroot = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in sroot.findall("m:si", ns):
+                shared.append("".join(t.text or "" for t in si.findall(".//m:t", ns)))
+
+        date_styles: set[int] = set()
+        if "xl/styles.xml" in zf.namelist():
+            stroot = ET.fromstring(zf.read("xl/styles.xml"))
+            custom_fmts: dict[int, str] = {}
+            nf_el = stroot.find("m:numFmts", ns)
+            if nf_el is not None:
+                for nf in nf_el.findall("m:numFmt", ns):
+                    custom_fmts[int(nf.attrib["numFmtId"])] = nf.attrib.get("formatCode", "")
+            builtin_dates = set(range(14, 23)) | set(range(45, 48))
+            xfs = stroot.find("m:cellXfs", ns)
+            if xfs is not None:
+                for idx, xf in enumerate(xfs.findall("m:xf", ns)):
+                    nfid = int(xf.attrib.get("numFmtId", "0"))
+                    fcode = custom_fmts.get(nfid, "").lower()
+                    fcode_clean = re.sub(r'"[^"]*"|\[[^\]]*\]', "", fcode)
+                    if nfid in builtin_dates or (any(ch in fcode_clean for ch in ("y", "d")) and "m" in fcode_clean):
+                        date_styles.add(idx)
+
+        sheet_name = next(
+            (n for n in sorted(zf.namelist()) if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")),
+            None,
+        )
+        if not sheet_name:
+            return []
+        wroot = ET.fromstring(zf.read(sheet_name))
+
+        def _col_idx(ref: str) -> int:
+            letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+            n = 0
+            for ch in letters:
+                n = n * 26 + (ord(ch) - 64)
+            return n - 1
+
+        matrix: list[list[str]] = []
+        for row_el in wroot.findall(".//m:sheetData/m:row", ns):
+            vals: dict[int, str] = {}
+            max_c = -1
+            for c_el in row_el.findall("m:c", ns):
+                ci = _col_idx(c_el.attrib.get("r", "A1"))
+                max_c = max(max_c, ci)
+                ctype = c_el.attrib.get("t", "")
+                s_idx = int(c_el.attrib.get("s", "-1")) if "s" in c_el.attrib else -1
+                v_el = c_el.find("m:v", ns)
+                is_el = c_el.find("m:is", ns)
+                val = ""
+                if ctype == "s" and v_el is not None and v_el.text is not None:
+                    val = shared[int(v_el.text)]
+                elif ctype == "inlineStr" and is_el is not None:
+                    val = "".join(t.text or "" for t in is_el.findall(".//m:t", ns))
+                elif ctype == "e":
+                    val = ""
+                elif v_el is not None and v_el.text is not None:
+                    raw_v = v_el.text.strip()
+                    if ctype in ("str", "b"):
+                        val = raw_v
+                    elif s_idx in date_styles:
+                        try:
+                            serial = float(raw_v)
+                            if 20000 <= serial <= 80000:
+                                val = (date(1899, 12, 30) + timedelta(days=int(round(serial)))).isoformat()
+                            else:
+                                val = raw_v
+                        except ValueError:
+                            val = raw_v
+                    else:
+                        val = raw_v
+                vals[ci] = val.strip()
+            if max_c >= 0:
+                matrix.append([vals.get(i, "") for i in range(max_c + 1)])
+
+        if not matrix:
+            return []
+        headers = [h.strip() for h in matrix[0]]
+        out: list[dict[str, str]] = []
+        for r in matrix[1:]:
+            if not any(r):
+                continue
+            out.append({headers[i]: (r[i] if i < len(r) else "") for i in range(len(headers)) if headers[i]})
+        return out
+
+
+def parse_tabular_upload(data: bytes, filename: str = "") -> list[dict[str, str]]:
+    if filename.lower().endswith(".xlsx") or data[:4] == b"PK\x03\x04":
+        return parse_xlsx_bytes(data)
+    text = data.decode("utf-8", errors="replace").lstrip("\ufeff")
+    first_line = text.splitlines()[0] if text.strip() else ""
+    delim = "\t" if ("\t" in first_line and "," not in first_line) else ","
+    return [dict(r) for r in csv.DictReader(io.StringIO(text), delimiter=delim)]
+
+
+def _discover_rnaseq_enrichment() -> tuple[dict[str, int], dict[int, int], dict[str, set[str]], dict[str, set[int]]]:
+    reads_by_sid: dict[str, int] = defaultdict(int)
+    reads_by_stt: dict[int, int] = defaultdict(int)
+    ana_sids: dict[str, set[str]] = defaultdict(set)
+    ana_stts: dict[str, set[int]] = defaultdict(set)
+
+    projects_dir = get_paths()["projects_dir"]
+    if not projects_dir.is_dir():
+        return reads_by_sid, reads_by_stt, ana_sids, ana_stts
+
+    seq_csv = projects_dir / "Nasal_Polyp" / "2_bioinformatics" / "input" / "provenance" / "sequencing_runs" / "all_samples_sequenced.csv"
+    if seq_csv.is_file():
+        _assert_not_restricted(seq_csv)
+        try:
+            with seq_csv.open("r", encoding="utf-8", errors="replace") as fh:
+                for sr in csv.DictReader(fh):
+                    raw_r = (sr.get("reads") or "").strip()
+                    if not raw_r:
+                        continue
+                    try:
+                        rd = int(float(raw_r))
+                    except ValueError:
+                        continue
+                    sid = (sr.get("sample_id") or "").strip()
+                    dsid = (sr.get("demux_sample_id") or "").strip()
+                    if sid:
+                        reads_by_sid[sid] += rd
+                    if dsid and dsid != sid:
+                        reads_by_sid[dsid] += rd
+                    tok = (
+                        sid[:6]
+                        if len(sid) >= 6 and sid[:6].isdigit()
+                        else (dsid[:6] if len(dsid) >= 6 and dsid[:6].isdigit() else "")
+                    )
+                    if tok:
+                        reads_by_stt[int(tok)] += rd
+        except OSError:
+            pass
+
+    known_count_relpaths: dict[str, list[str]] = {
+        "Unknown_Primary": ["input/discovery/counts.csv"],
+        "Nasal_Polyp": ["2_bioinformatics/input/gene_counts.csv"],
+        "Sinonasal_Malignancies": [
+            "2_bioinformatics/input/cohort/bulk/bulk_gene_counts.csv",
+            "2_bioinformatics/input/cohort/lcm/lcm_gene_counts.csv",
+        ],
+        "Sequencing_First": ["2_bioinformatics/input/NPC_Diagnostic/gene_counts.csv"],
+        "Liposarcoma": [
+            "2_lpsscore/data/NUS/blinded_gene_counts.csv",
+            "2_lpsscore/data/NUS/bulk_lcm_gene_counts.csv",
+        ],
+    }
+    for pslug, rels in known_count_relpaths.items():
+        for rel in rels:
+            cf = projects_dir / pslug / rel
+            if not cf.is_file():
+                continue
+            _assert_not_restricted(cf)
+            try:
+                with cf.open("r", encoding="utf-8", errors="replace") as fh:
+                    hdr = next(csv.reader(fh), [])
+                for col in hdr[1:]:
+                    c = col.strip().strip('"')
+                    if not c:
+                        continue
+                    ana_sids[pslug].add(c)
+                    if len(c) >= 6 and c[:6].isdigit():
+                        ana_stts[pslug].add(int(c[:6]))
+            except OSError:
+                pass
+
+    ip_meta = projects_dir / "Inverted_Papilloma" / "2_final_analysis" / "input" / "sample_metadata.csv"
+    if ip_meta.is_file():
+        _assert_not_restricted(ip_meta)
+        try:
+            with ip_meta.open("r", encoding="utf-8", errors="replace") as fh:
+                for r in csv.DictReader(fh):
+                    lid = (r.get("library_id") or "").strip()
+                    if lid:
+                        ana_sids["Inverted_Papilloma"].add(lid)
+                        if lid.isdigit():
+                            ana_stts["Inverted_Papilloma"].add(int(lid))
+        except OSError:
+            pass
+
+    return reads_by_sid, reads_by_stt, ana_sids, ana_stts
+
+
+def _pick_col(row: dict[str, Any], *names: str) -> str:
+    lower_map = {k.lower().strip(): v for k, v in row.items() if k}
+    for n in names:
+        if n in row and row[n] is not None:
+            return str(row[n]).strip()
+        low = n.lower().strip()
+        if low in lower_map and lower_map[low] is not None:
+            return str(lower_map[low]).strip()
+    return ""
+
+
+def import_rnaseq_data(
+    data: bytes,
+    filename: str = "",
+    default_project_slug: str = "",
+    auto_create_projects: bool = True,
+) -> dict[str, Any]:
+    rows = parse_tabular_upload(data, filename=filename)
+    if not rows:
+        raise ValueError("Uploaded file contains no library rows")
+
+    reads_by_sid, reads_by_stt, ana_sids, ana_stts = _discover_rnaseq_enrichment()
+    ts = now_iso()
+
+    upserted = 0
+    lcm_cnt = 0
+    bulk_cnt = 0
+    seq_cnt = 0
+    prep_cnt = 0
+    hold_cnt = 0
+    skipped = 0
+    projects_touched: set[str] = set()
+    observed_comps: dict[str, Counter[str]] = defaultdict(Counter)
+
+    with connect() as conn:
+        existing_projs: dict[str, str] = {}
+        for pr in conn.execute("SELECT slug, name FROM projects").fetchall():
+            existing_projs[pr["slug"].lower()] = pr["slug"]
+            existing_projs[pr["name"].lower().replace(" ", "_")] = pr["slug"]
+            existing_projs[pr["name"].lower()] = pr["slug"]
+
+        def _resolve_proj(raw_code: str, raw_cohort: str) -> tuple[str, str]:
+            code_up = raw_code.strip().upper()
+            cohort_up = raw_cohort.strip().upper()
+            if code_up in RNASEQ_PROJECT_CODE_MAP:
+                mapped_slug, mapped_cohort = RNASEQ_PROJECT_CODE_MAP[code_up]
+                return mapped_slug, (cohort_up or mapped_cohort)
+            if raw_code.strip():
+                key = raw_code.strip().lower()
+                key_u = key.replace(" ", "_")
+                if key in existing_projs:
+                    return existing_projs[key], cohort_up
+                if key_u in existing_projs:
+                    return existing_projs[key_u], cohort_up
+                if auto_create_projects:
+                    slug = re.sub(r"[^A-Za-z0-9_\-]+", "_", raw_code.strip()).strip("_")
+                    return slug, cohort_up
+            return default_project_slug.strip(), cohort_up
+
+        for row in rows:
+            sample_id = _pick_col(row, "sample_ID", "sample_id", "library_id")
+            block_id = _pick_col(row, "sample_block", "block_id", "block")
+            if not sample_id or not block_id or "/" in block_id or "\\" in block_id or SURGICAL_BLOCK_RE.match(block_id):
+                skipped += 1
+                continue
+
+            raw_proj = _pick_col(row, "project", "project_slug")
+            raw_cohort = _pick_col(row, "cohort", "subgroup")
+            pslug, cohort = _resolve_proj(raw_proj, raw_cohort)
+            if not pslug:
+                skipped += 1
+                continue
+
+            if pslug.lower() not in existing_projs:
+                if not auto_create_projects:
+                    skipped += 1
+                    continue
+                disp_name = pslug.replace("_", " ")
+                conn.execute(
+                    """
+                    INSERT INTO projects (slug, name, compartments_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(slug) DO NOTHING
+                    """,
+                    (pslug, disp_name, json.dumps(["ROI"]), ts),
+                )
+                existing_projs[pslug.lower()] = pslug
+
+            input_type = _pick_col(row, "input_type")
+            raw_lib_type = _pick_col(row, "lib_type", "type").upper()
+            if raw_lib_type in RNASEQ_TYPES:
+                lib_type = raw_lib_type
+            elif input_type == "pre_isolated_RNA":
+                lib_type = "BULK"
+            else:
+                lib_type = "LCM"
+            if not input_type:
+                input_type = "pre_isolated_RNA" if lib_type == "BULK" else "FFPE_tissue_block_sections"
+
+            raw_comp = _pick_col(row, "dissection_index", "compartment", "roi").upper()
+            if lib_type == "BULK" and raw_comp in ("", "NA"):
+                compartment = "BULK"
+            else:
+                compartment = raw_comp or ("BULK" if lib_type == "BULK" else "ROI")
+
+            raw_pool = _pick_col(row, "Pooling#", "pooling_date", "pooling")
+            raw_status = _pick_col(row, "status").lower()
+            if raw_status in RNASEQ_STATUSES:
+                status = raw_status
+                pooling_date = "" if raw_pool.upper() == "NA" else raw_pool
+            else:
+                if not raw_pool:
+                    status = "prepped"
+                    pooling_date = ""
+                elif raw_pool.upper() in ("NA", "N/A", "#N/A"):
+                    status = "hold"
+                    pooling_date = ""
+                else:
+                    status = "sequenced"
+                    pooling_date = raw_pool
+
+            stt = _clean_opt_int(_pick_col(row, "STT", "stt"))
+            if stt is None and len(sample_id) >= 6 and sample_id[:6].isdigit():
+                stt = int(sample_id[:6])
+
+            seq_reads = _clean_opt_int(_pick_col(row, "sequenced_reads", "reads"))
+            if seq_reads is None and status == "sequenced":
+                seq_reads = reads_by_sid.get(sample_id) or (reads_by_stt.get(stt) if stt is not None else None)
+
+            raw_ana = _pick_col(row, "in_analysis").lower()
+            if raw_ana in ("1", "true", "yes", "y"):
+                in_ana = 1
+            elif raw_ana in ("0", "false", "no", "n"):
+                in_ana = 0
+            else:
+                in_ana = (
+                    1
+                    if (sample_id in ana_sids.get(pslug, set()) or (stt is not None and stt in ana_stts.get(pslug, set())))
+                    else 0
+                )
+
+            pcr_idx = _pick_col(row, "index", "pcr_index")
+            if pcr_idx.upper() == "NA":
+                pcr_idx = ""
+            batch_no = _pick_col(row, "batch_no", "batch_id", "batch")
+            if batch_no.upper() == "NA":
+                batch_no = ""
+            prot_ver = _pick_col(row, "protocol_version")
+            if prot_ver.upper() == "NA":
+                prot_ver = ""
+
+            raw_qpcr = _pick_col(row, "qPCR_conc_nM", "qpcr_nm")
+            qpcr_val = _clean_opt_float(raw_qpcr)
+            row_notes = _pick_col(row, "notes")
+            if qpcr_val is None and raw_qpcr and raw_qpcr.upper() not in ("NA", "N/A", "#N/A", "-"):
+                tag = f"qPCR: {raw_qpcr}"
+                row_notes = f"{row_notes}; {tag}".strip("; ") if row_notes and tag not in row_notes else (row_notes or tag)
+
+            conn.execute(
+                """
+                INSERT INTO rnaseq_libraries (
+                    project_slug, cohort, stt, sample_id, lib_type, input_type,
+                    block_id, block_year, compartment, status, prep_date,
+                    protocol_version, batch_no, area, pcr_index, ts4200_pct,
+                    fragment_bp, qpcr_nm, pooling_date, sequenced_reads,
+                    in_analysis, old_id, notes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sample_id) DO UPDATE SET
+                    project_slug=excluded.project_slug,
+                    cohort=excluded.cohort,
+                    stt=excluded.stt,
+                    lib_type=excluded.lib_type,
+                    input_type=excluded.input_type,
+                    block_id=excluded.block_id,
+                    block_year=excluded.block_year,
+                    compartment=excluded.compartment,
+                    status=excluded.status,
+                    prep_date=excluded.prep_date,
+                    protocol_version=excluded.protocol_version,
+                    batch_no=excluded.batch_no,
+                    area=excluded.area,
+                    pcr_index=excluded.pcr_index,
+                    ts4200_pct=excluded.ts4200_pct,
+                    fragment_bp=excluded.fragment_bp,
+                    qpcr_nm=excluded.qpcr_nm,
+                    pooling_date=excluded.pooling_date,
+                    sequenced_reads=COALESCE(excluded.sequenced_reads, rnaseq_libraries.sequenced_reads),
+                    in_analysis=excluded.in_analysis,
+                    old_id=CASE WHEN excluded.old_id != '' THEN excluded.old_id ELSE rnaseq_libraries.old_id END,
+                    notes=CASE WHEN excluded.notes != '' THEN excluded.notes ELSE rnaseq_libraries.notes END,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    pslug,
+                    cohort,
+                    stt,
+                    sample_id,
+                    lib_type,
+                    input_type,
+                    block_id,
+                    _clean_opt_int(_pick_col(row, "block_year")),
+                    compartment,
+                    status,
+                    _pick_col(row, "date", "prep_date"),
+                    prot_ver,
+                    batch_no,
+                    _clean_opt_float(_pick_col(row, "microdissected_area_total", "area")),
+                    pcr_idx,
+                    _clean_opt_float(_pick_col(row, "TS4200_integrated_area_%", "ts4200_pct")),
+                    _clean_opt_float(_pick_col(row, "average_fragment_size", "fragment_bp")),
+                    qpcr_val,
+                    pooling_date,
+                    seq_reads,
+                    in_ana,
+                    _pick_col(row, "old_id"),
+                    row_notes,
+                    ts,
+                ),
+            )
+
+            upserted += 1
+            projects_touched.add(pslug)
+            if lib_type == "BULK":
+                bulk_cnt += 1
+            else:
+                lcm_cnt += 1
+                if compartment and compartment != "BULK":
+                    observed_comps[pslug][compartment] += 1
+            if status == "sequenced":
+                seq_cnt += 1
+            elif status == "prepped":
+                prep_cnt += 1
+            else:
+                hold_cnt += 1
+
+        # Refresh project compartments_json from actual observed LCM compartments
+        for pslug, comp_counter in observed_comps.items():
+            ordered_comps = [c for c, _ in comp_counter.most_common()]
+            if ordered_comps:
+                conn.execute(
+                    "UPDATE projects SET compartments_json = ?, updated_at = ? WHERE slug = ?",
+                    (json.dumps(ordered_comps), ts, pslug),
+                )
+
+    return {
+        "libraries_upserted": upserted,
+        "lcm_count": lcm_cnt,
+        "bulk_count": bulk_cnt,
+        "sequenced_count": seq_cnt,
+        "prepped_count": prep_cnt,
+        "hold_count": hold_cnt,
+        "rows_skipped": skipped,
+        "projects_touched": sorted(projects_touched),
+    }
+
+
+def export_rnaseq_csv(
+    project_slug: str | None = None,
+    lib_type: str | None = None,
+    cohort: str | None = None,
+    status_filter: str | None = None,
+    compartment: str | None = None,
+    batch_no: str | None = None,
+    search: str | None = None,
+) -> str:
+    view = get_rnaseq_view(
+        project_slug=project_slug,
+        lib_type=lib_type,
+        cohort=cohort,
+        status_filter=status_filter,
+        compartment=compartment,
+        batch_no=batch_no,
+        search=search,
+    )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "project_slug",
+            "cohort",
+            "stt",
+            "sample_id",
+            "lib_type",
+            "input_type",
+            "block_id",
+            "block_year",
+            "compartment",
+            "status",
+            "prep_date",
+            "protocol_version",
+            "batch_no",
+            "area",
+            "pcr_index",
+            "ts4200_pct",
+            "fragment_bp",
+            "qpcr_nm",
+            "pooling_date",
+            "sequenced_reads",
+            "in_analysis",
+            "old_id",
+            "notes",
+        ]
+    )
+    for lib in view["libraries"]:
+        writer.writerow(
+            [
+                lib["project_slug"],
+                lib["cohort"],
+                lib["stt"] if lib["stt"] is not None else "",
+                lib["sample_id"],
+                lib["lib_type"],
+                lib["input_type"],
+                lib["block_id"],
+                lib["block_year"] if lib["block_year"] is not None else "",
+                lib["compartment"],
+                lib["status"],
+                lib["prep_date"],
+                lib["protocol_version"],
+                lib["batch_no"],
+                lib["area"] if lib["area"] is not None else "",
+                lib["pcr_index"],
+                lib["ts4200_pct"] if lib["ts4200_pct"] is not None else "",
+                lib["fragment_bp"] if lib["fragment_bp"] is not None else "",
+                round(lib["qpcr_nm"], 3) if lib["qpcr_nm"] is not None else "",
+                lib["pooling_date"],
+                lib["sequenced_reads"] if lib["sequenced_reads"] is not None else "",
+                1 if lib["in_analysis"] else 0,
+                lib["old_id"],
+                lib["notes"],
+            ]
+        )
     return buf.getvalue()

@@ -39,10 +39,17 @@ def cmd_brief(args: argparse.Namespace) -> None:
         roll = f" (rolled over from {t['scheduled_date']})" if t["rolled_over"] else ""
         print(f"  [{mark}] #{t['id']}{tstr}{proj} {t['title']}{roll}")
 
-    c = b["lcm_counts"]
-    print(
-        f"\n[LCM Dissection Queue] Queued: {c['queued']} | Redo: {c['redo']} | Need: {c['need']} | Have: {c['have']}"
-    )
+    rc = b.get("rnaseq_counts") or {}
+    if rc.get("total"):
+        print(
+            f"\n[RNA-Seq Libraries] Total: {rc['total']} (LCM: {rc['lcm']} | BULK: {rc['bulk']}) — "
+            f"Sequenced: {rc['sequenced']} | Prepped (Pending Pool): {rc['prepped']} | Hold: {rc['hold']} | In Analysis: {rc['in_analysis']}"
+        )
+    else:
+        c = b["lcm_counts"]
+        print(
+            f"\n[RNA-Seq Queue] Queued: {c['queued']} | Redo: {c['redo']} | Need: {c['need']} | Have: {c['have']}"
+        )
     for item in b["lcm_priority"][:10]:
         sub = f" ({item['subgroup']})" if item["subgroup"] else ""
         print(f"  - [{item['status'].upper()}] {item['project_slug']} :: {item['block_id']}{sub} -> {item['compartment']} ({item['assay']})")
@@ -250,6 +257,57 @@ def cmd_lcm(args: argparse.Namespace) -> None:
             print(f"Updated {args.project} :: {args.block_id} [{res['compartment']}] -> {res['status']}")
 
 
+def cmd_rnaseq(args: argparse.Namespace) -> None:
+    db.init_db()
+    if args.subcmd == "list":
+        view = db.get_rnaseq_view(
+            project_slug=args.project,
+            lib_type=args.type,
+            cohort=args.cohort,
+            status_filter=args.status,
+            compartment=args.compartment,
+            batch_no=args.batch,
+            search=args.search,
+        )
+        if args.json:
+            _print_json(view)
+            return
+        sc = view["status_counts"]
+        tc = view["type_counts"]
+        print(
+            f"Showing {view['total_matching']} libraries across {view['block_count']} blocks "
+            f"(LCM: {tc['LCM']} | BULK: {tc['BULK']} | Sequenced: {sc['sequenced']} | Prepped: {sc['prepped']} | Hold: {sc['hold']})"
+        )
+        for lib in view["libraries"][: args.limit]:
+            coh = f" [{lib['cohort']}]" if lib["cohort"] else ""
+            pool = f" pool={lib['pooling_date']}" if lib["pooling_date"] else ""
+            print(
+                f"  {lib['project_slug']}{coh} :: {lib['block_id']} | {lib['lib_type']} | "
+                f"{lib['compartment']:14s} | {lib['sample_id']:30s} | {lib['status']}{pool}"
+            )
+        if view["total_matching"] > args.limit:
+            print(f"  ... ({view['total_matching'] - args.limit} more; pass --limit to show all)")
+    elif args.subcmd == "import":
+        fpath = Path(args.file).expanduser().resolve()
+        if not fpath.is_file():
+            sys.exit(f"Error: file not found: {fpath}")
+        res = sync.import_rnaseq_data(
+            data=fpath.read_bytes(),
+            filename=fpath.name,
+            default_project_slug=args.project or "",
+            auto_create_projects=True,
+        )
+        if args.json:
+            _print_json(res)
+            return
+        print(
+            f"Imported {res['libraries_upserted']} libraries "
+            f"(LCM: {res['lcm_count']}, BULK: {res['bulk_count']} | "
+            f"Sequenced: {res['sequenced_count']}, Prepped: {res['prepped_count']}, Hold: {res['hold_count']} | "
+            f"Skipped: {res['rows_skipped']}) across {', '.join(res['projects_touched'])}"
+        )
+
+
 def cmd_protocol(args: argparse.Namespace) -> None:
     if args.subcmd == "list":
         items = markdown_sop.list_protocols()
@@ -367,7 +425,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd = sub.add_parser("update", help="Pull latest updates from GitHub and reload focal.service")
     p_upd.set_defaults(func=cmd_update)
 
-    p_brief = sub.add_parser("brief", help="Show today's agenda, queued LCM dissections, and project blockers")
+    p_brief = sub.add_parser("brief", help="Show today's agenda, RNA-Seq library summary, and project blockers")
     p_brief.add_argument("--json", action="store_true")
     p_brief.set_defaults(func=cmd_brief)
 
@@ -468,6 +526,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--lib-status")
     p_ls.add_argument("--notes")
     p_lcm.set_defaults(func=cmd_lcm)
+
+    p_rna = sub.add_parser("rnaseq", help="Query or import RNA-Seq libraries (LCM & BULK)")
+    rna_sub = p_rna.add_subparsers(dest="subcmd", required=True)
+    p_rl = rna_sub.add_parser("list")
+    p_rl.add_argument("--type", choices=["LCM", "BULK", "ALL"])
+    p_rl.add_argument("--project")
+    p_rl.add_argument("--cohort")
+    p_rl.add_argument("--status", choices=["sequenced", "prepped", "hold", "in_analysis"])
+    p_rl.add_argument("--compartment")
+    p_rl.add_argument("--batch")
+    p_rl.add_argument("--search")
+    p_rl.add_argument("--limit", type=int, default=60)
+    p_rl.add_argument("--json", action="store_true")
+    p_ri = rna_sub.add_parser("import")
+    p_ri.add_argument("file", help="Path to .xlsx or .csv library prep summary")
+    p_ri.add_argument("--project", help="Default project slug when file lacks a project column")
+    p_ri.add_argument("--json", action="store_true")
+    p_rna.set_defaults(func=cmd_rnaseq)
 
     p_prot = sub.add_parser("protocol", help="List or remove protocols")
     prot_sub = p_prot.add_subparsers(dest="subcmd", required=True)

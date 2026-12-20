@@ -1386,3 +1386,304 @@ code {
     bottom: 74px;
   }
 }
+
+/* =========================================================
+   RNA-Seq View: LCM/BULK Type Switch, Project Tabs,
+   Natural Block-ID Grouping & Compartment Color System
+   ========================================================= */
+
+.rna-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.rna-type-bar {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  background: var(--field);
+  padding: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  gap: 4px;
+  align-self: flex-start;
+}
+
+.rna-type-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  border-radius: 9px;
+  color: var(--mute);
+  transition: background-color 0.14s, color 0.14s, box-shadow 0.14s;
+  min-width: 190px;
+}
+
+.rna-type-btn:hover {
+  color: var(--fg);
+  background: var(--hover);
+}
+
+.rna-type-btn.active {
+  background: var(--paper);
+  color: var(--fg);
+  box-shadow: var(--shadow);
+}
+
+.rna-type-title {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.22;
+}
+
+.rna-type-title strong {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.rna-type-title small {
+  font-size: 11.5px;
+  color: var(--mute);
+  font-weight: 450;
+}
+
+.rna-type-cnt {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  background: var(--field);
+  color: var(--mute);
+}
+
+.rna-type-btn.active .rna-type-cnt {
+  background: var(--tint);
+  color: var(--accent);
+}
+
+/* Horizontal Project Switcher */
+.rna-proj-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rna-proj-pill {
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--edge);
+  background: var(--paper);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 520;
+  gap: 7px;
+  transition: border-color 0.12s, background-color 0.12s, color 0.12s;
+}
+
+.rna-proj-pill:hover {
+  background: var(--field);
+  border-color: var(--ring);
+}
+
+.rna-proj-pill.active {
+  background: var(--tint);
+  border-color: var(--primary);
+  color: var(--accent);
+  font-weight: 620;
+}
+
+.rna-proj-pill.zero {
+  opacity: 0.52;
+}
+
+.rna-proj-pill .pill-cnt {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--mute);
+  font-weight: 550;
+}
+
+.rna-proj-pill.active .pill-cnt {
+  color: var(--accent);
+}
+
+/* Color-Highlighted Compartment Legend & Badges */
+.rna-comp-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.comp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  font-variant-numeric: tabular-nums;
+}
+
+button.comp-pill {
+  cursor: pointer;
+}
+
+button.comp-pill.dimmed {
+  opacity: 0.38;
+}
+
+button.comp-pill.selected {
+  box-shadow: 0 0 0 2px var(--primary);
+}
+
+.comp-pill .comp-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+/* Light Mode Semantic Compartment Palette */
+.comp-epi     { background: #e0f2fe; color: #0369a1; border-color: #bae6fd; }
+.comp-sep     { background: #cffafe; color: #0e7490; border-color: #a5f3fc; }
+.comp-crypt   { background: #e0e7ff; color: #4338ca; border-color: #c7d2fe; }
+.comp-immune  { background: #dcfce7; color: #15803d; border-color: #bbf7d0; }
+.comp-gc      { background: #ccfbf1; color: #0f766e; border-color: #99f6e4; }
+.comp-stroma  { background: #fef3c7; color: #b45309; border-color: #fde68a; }
+.comp-nme     { background: #fef9c3; color: #854d0e; border-color: #fef08a; }
+.comp-gland   { background: #f3e8ff; color: #7e22ce; border-color: #e9d5ff; }
+.comp-tum     { background: #ffe4e6; color: #be123c; border-color: #fecdd3; }
+.comp-scc     { background: #fce7f3; color: #be185d; border-color: #fbcfe8; }
+.comp-pap     { background: #ffedd5; color: #c2410c; border-color: #fed7aa; }
+.comp-dsp     { background: #fee2e2; color: #b91c1c; border-color: #fecaca; }
+.comp-nat     { background: #ecfccb; color: #3f6212; border-color: #d9f99d; }
+.comp-roi     { background: #d5f5f6; color: #0f766e; border-color: #99e6ea; }
+.comp-bulk    { background: #f1f5f9; color: #475569; border-color: #e2e8f0; }
+
+/* Dark Mode Semantic Compartment Palette */
+:root.dark .comp-epi     { background: #0c4a6e; color: #7dd3fc; border-color: #075985; }
+:root.dark .comp-sep     { background: #164e63; color: #67e8f9; border-color: #155e75; }
+:root.dark .comp-crypt   { background: #312e81; color: #a5b4fc; border-color: #3730a3; }
+:root.dark .comp-immune  { background: #14532d; color: #86efac; border-color: #166534; }
+:root.dark .comp-gc      { background: #134e4a; color: #5eead4; border-color: #115e59; }
+:root.dark .comp-stroma  { background: #451a03; color: #fcd34d; border-color: #78350f; }
+:root.dark .comp-nme     { background: #422006; color: #fde047; border-color: #713f12; }
+:root.dark .comp-gland   { background: #3b0764; color: #d8b4fe; border-color: #581c87; }
+:root.dark .comp-tum     { background: #4c0519; color: #fda4af; border-color: #881337; }
+:root.dark .comp-scc     { background: #500724; color: #f9a8d4; border-color: #831843; }
+:root.dark .comp-pap     { background: #431407; color: #fdba74; border-color: #7c2d12; }
+:root.dark .comp-dsp     { background: #450a0a; color: #fca5a5; border-color: #7f1d1d; }
+:root.dark .comp-nat     { background: #1a2e05; color: #bef264; border-color: #365314; }
+:root.dark .comp-roi     { background: #123e44; color: #5eead4; border-color: #17565e; }
+:root.dark .comp-bulk    { background: #334155; color: #cbd5e1; border-color: #475569; }
+
+/* 3-State RNA-Seq Library Status Badges */
+.rna-st-sequenced { background: var(--green-tint); color: var(--green); }
+.rna-st-prepped   { background: var(--tint); color: var(--accent); }
+.rna-st-hold      { background: var(--field); color: var(--mute); }
+
+/* RNA-Seq Block-Ordered Library Table */
+.rna-table {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 780px;
+  font-size: 13px;
+}
+
+.rna-table th,
+.rna-table td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.rna-table th {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mute);
+  background: var(--sidebar);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.rna-table tbody tr {
+  cursor: pointer;
+  transition: background-color 0.1s;
+}
+
+.rna-table tbody tr:hover {
+  background: var(--field);
+}
+
+.rna-table tbody tr.block-start td {
+  border-top: 1.8px solid var(--edge);
+}
+
+.rna-table tbody tr:first-child.block-start td {
+  border-top: 0;
+}
+
+.rna-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.rna-block-cell {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 650;
+  font-size: 12.8px;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.rna-block-cont {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--mute);
+  padding-left: 10px;
+  white-space: nowrap;
+}
+
+.rna-block-cnt {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--field);
+  color: var(--mute);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.rna-sid {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.3px;
+  color: var(--fg);
+  font-weight: 520;
+}
+
+.rna-num {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .rna-type-bar {
+    width: 100%;
+  }
+  .rna-type-btn {
+    min-width: 0;
+    padding: 8px 10px;
+  }
+}

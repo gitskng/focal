@@ -299,7 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         nav.addItem(withTitle: "Today", action: #selector(navToday), keyEquivalent: "1").target = self
         nav.addItem(withTitle: "Experiments", action: #selector(navExperiments), keyEquivalent: "2").target = self
         nav.addItem(withTitle: "Projects", action: #selector(navProjects), keyEquivalent: "3").target = self
-        nav.addItem(withTitle: "LCM Dissection", action: #selector(navLcm), keyEquivalent: "4").target = self
+        nav.addItem(withTitle: "RNA-Seq", action: #selector(navLcm), keyEquivalent: "4").target = self
         nav.addItem(withTitle: "Protocols", action: #selector(navProtocols), keyEquivalent: "5").target = self
 
         let win = menu("Window")
@@ -410,7 +410,7 @@ final class FocalWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUID
     }
 
     private func downloadFile(from url: URL) {
-        let fallbackName = url.path.hasSuffix(".ics") ? "focal_calendar.ics" : "focal_lcm_export.csv"
+        let fallbackName = url.path.hasSuffix(".ics") ? "focal_calendar.ics" : "focal_rnaseq_export.csv"
         web.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
             let sessionCfg = URLSessionConfiguration.ephemeral
             let jar = HTTPCookieStorage()

@@ -1,7 +1,7 @@
 {
   "name": "Focal",
   "short_name": "Focal",
-  "description": "Lab assistant for experiments, project progress, LCM dissection, and protocols",
+  "description": "Lab assistant for experiments, project progress, RNA-Seq libraries, and protocols",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",

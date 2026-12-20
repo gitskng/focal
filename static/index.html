@@ -11,7 +11,7 @@
   <link rel="manifest" href="/static/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/static/styles.css?v=0.4.2" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.5.0" />
 </head>
 <body>
   <!-- Hidden SVG icon sprite (Peek-style crisp 1.7px stroke icons + soft duotone art) -->
@@ -51,6 +51,11 @@
         <circle cx="12" cy="12" r="7.5" />
         <circle cx="12" cy="12" r="2" />
         <path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3" />
+      </symbol>
+      <symbol id="i-rnaseq" viewBox="0 0 24 24">
+        <path d="M6 3c0 4.5 12 4.5 12 9s-12 4.5-12 9" />
+        <path d="M18 3c0 4.5-12 4.5-12 9s12 4.5 12 9" />
+        <path d="M8.2 6h7.6M8.2 18h7.6" />
       </symbol>
       <symbol id="i-book" viewBox="0 0 24 24">
         <path d="M5 4.5h11.5A2.5 2.5 0 0 1 19 7v12.5H6.5A1.5 1.5 0 0 1 5 18V4.5z" />
@@ -173,8 +178,8 @@
           <span class="nav-cnt" id="cnt-projects"></span>
         </button>
         <button class="nav-btn" data-nav="lcm">
-          <svg class="icon"><use href="#i-reticle" /></svg>
-          <span>LCM Dissection</span>
+          <svg class="icon"><use href="#i-rnaseq" /></svg>
+          <span>RNA-Seq</span>
           <span class="nav-cnt" id="cnt-lcm"></span>
         </button>
         <button class="nav-btn" data-nav="protocols">
@@ -253,7 +258,7 @@
           <svg class="icon"><use href="#i-folder" /></svg><span>Projects</span>
         </button>
         <button class="mob-tab" data-nav="lcm">
-          <svg class="icon"><use href="#i-reticle" /></svg><span>LCM</span>
+          <svg class="icon"><use href="#i-rnaseq" /></svg><span>RNA-Seq</span>
         </button>
         <button class="mob-tab" data-nav="protocols">
           <svg class="icon"><use href="#i-book" /></svg><span>SOPs</span>
@@ -274,6 +279,6 @@
   </div>
 
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=0.4.2"></script>
+  <script src="/static/app.js?v=0.5.0"></script>
 </body>
 </html>

@@ -81,6 +81,8 @@ def test_zero_leak_before_login_and_registration_lock(isolated_env):
     assert client.get("/api/protocols").status_code == 401
     assert client.get("/api/events").status_code == 401
     assert client.get("/api/calendar.ics").status_code == 401
+    assert client.get("/api/rnaseq").status_code == 401
+    assert client.get("/api/rnaseq/export.csv").status_code == 401
 
     # First account succeeds and locks public registration
     admin = _setup_admin(client, "alice", "secret123")
@@ -318,3 +320,168 @@ def test_pwa_mac_and_windows_applet_endpoints(isolated_env):
         cs_src = zf.read("Focal.cs").decode("utf-8")
         assert '$"' not in cs_src
         assert not re.search(r"\?\.", cs_src)
+
+
+def _build_minimal_xlsx(rows: list[list[tuple[str, str]]]) -> bytes:
+    """Build a minimal valid OpenXML .xlsx in memory. Each cell is (kind, value) where kind is 'str', 'num', or 'date_serial'."""
+    shared: list[str] = []
+    s_index: dict[str, int] = {}
+
+    def _sid(s: str) -> int:
+        if s not in s_index:
+            s_index[s] = len(shared)
+            shared.append(s)
+        return s_index[s]
+
+    def _col_let(idx: int) -> str:
+        out = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            out = chr(65 + rem) + out
+        return out
+
+    sheet_rows_xml = []
+    for r_i, row in enumerate(rows, start=1):
+        cells_xml = []
+        for c_i, (kind, val) in enumerate(row):
+            ref = f"{_col_let(c_i)}{r_i}"
+            if val == "":
+                continue
+            if kind == "str":
+                cells_xml.append(f'<c r="{ref}" t="s"><v>{_sid(val)}</v></c>')
+            elif kind == "date_serial":
+                cells_xml.append(f'<c r="{ref}" s="1"><v>{val}</v></c>')
+            else:
+                cells_xml.append(f'<c r="{ref}"><v>{val}</v></c>')
+        sheet_rows_xml.append(f'<row r="{r_i}">{"".join(cells_xml)}</row>')
+
+    shared_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        + "".join(f"<si><t>{s}</t></si>" for s in shared)
+        + "</sst>"
+    )
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<cellXfs count="2">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>'
+        '<xf numFmtId="14" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/>'
+        "</cellXfs></styleSheet>"
+    )
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(sheet_rows_xml)}</sheetData></worksheet>'
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/sharedStrings.xml", shared_xml)
+        zf.writestr("xl/styles.xml", styles_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    return buf.getvalue()
+
+
+def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
+    client, _, _ = isolated_env
+    admin = _setup_admin(client)
+
+    headers = [
+        ("str", h)
+        for h in (
+            "date",
+            "STT",
+            "project",
+            "sample_ID",
+            "input_type",
+            "batch_no",
+            "sample_block",
+            "dissection_index",
+            "qPCR_conc_nM",
+            "Pooling#",
+        )
+    ]
+    # 45900 = 2025-08-31 in Excel 1900 date system (1899-12-30 + 45900 days)
+    xlsx_bytes = _build_minimal_xlsx(
+        [
+            headers,
+            [("date_serial", "45900"), ("num", "250010"), ("str", "TONSIL"), ("str", "250010_01_10A_EPI"), ("str", "FFPE_tissue_block_sections"), ("num", "90"), ("str", "01_10A"), ("str", "EPI"), ("num", "42.5"), ("date_serial", "45905")],
+            [("date_serial", "45900"), ("num", "250002"), ("str", "TONSIL"), ("str", "250002_01_02A_CRYPT"), ("str", "FFPE_tissue_block_sections"), ("num", "90"), ("str", "01_02A"), ("str", "CRYPT"), ("str", "RETRY"), ("str", "")],
+            [("date_serial", "45900"), ("num", "250020"), ("str", "HNSCCUP"), ("str", "250020_STF001_A2_TUM"), ("str", "FFPE_tissue_block_sections"), ("num", "91"), ("str", "STF001_A2"), ("str", "TUM"), ("num", "12.1"), ("str", "NA")],
+            [("date_serial", "45900"), ("num", "250030"), ("str", "NP"), ("str", "250030_107NP"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "107NP"), ("str", "NA"), ("str", "NA"), ("str", "2025-09-10")],
+            [("date_serial", "45900"), ("num", "250031"), ("str", "NP"), ("str", "250031_15NP"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "15NP"), ("str", "NA"), ("str", "NA"), ("str", "")],
+            # Surgical pathology number must be skipped by SURGICAL_BLOCK_RE
+            [("date_serial", "45900"), ("num", "259999"), ("str", "NP"), ("str", "259999_RAW"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "SP99-12345"), ("str", "NA"), ("str", "NA"), ("str", "")],
+        ]
+    )
+
+    imp = client.post(
+        "/api/rnaseq/import?filename=raw_library_prep_summary.xlsx",
+        content=xlsx_bytes,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert imp.status_code == 200
+    res = imp.json()
+    assert res["libraries_upserted"] == 5
+    assert res["lcm_count"] == 3
+    assert res["bulk_count"] == 2
+    assert res["sequenced_count"] == 2
+    assert res["prepped_count"] == 2
+    assert res["hold_count"] == 1
+    assert res["rows_skipped"] == 1
+
+    # Level 1 & 2: LCM -> Unknown_Primary has both HNSCCUP and TONSIL cohorts, naturally ordered by block_id
+    up_view = client.get("/api/rnaseq?lib_type=LCM&project_slug=Unknown_Primary").json()
+    assert up_view["type_counts"] == {"LCM": 3, "BULK": 2, "ALL": 5}
+    assert [lib["block_id"] for lib in up_view["libraries"]] == ["01_02A", "01_10A", "STF001_A2"]
+    assert {c["cohort"]: c["count"] for c in up_view["cohort_counts"]} == {"TONSIL": 2, "HNSCCUP": 1}
+    # Non-numeric qPCR string 'RETRY' was preserved safely in notes
+    crypt_lib = up_view["libraries"][0]
+    assert crypt_lib["status"] == "prepped"
+    assert "qPCR: RETRY" in crypt_lib["notes"]
+
+    # Cohort filter isolates TONSIL
+    tonsil_only = client.get("/api/rnaseq?lib_type=LCM&project_slug=Unknown_Primary&cohort=TONSIL").json()
+    assert tonsil_only["total_matching"] == 2
+
+    # Natural block_id sort on BULK: 15NP comes before 107NP
+    np_bulk = client.get("/api/rnaseq?lib_type=BULK&project_slug=Nasal_Polyp").json()
+    assert [lib["block_id"] for lib in np_bulk["libraries"]] == ["15NP", "107NP"]
+    assert np_bulk["libraries"][0]["compartment"] == "BULK"
+
+    # CRUD: create, patch status -> sequenced, and delete a library
+    created = client.post(
+        "/api/rnaseq/libraries",
+        json={
+            "project_slug": "Cohort_Alpha",
+            "sample_id": "260900_BLK2_IMMUNE",
+            "lib_type": "LCM",
+            "block_id": "BLK_02",
+            "compartment": "IMMUNE",
+            "status": "prepped",
+        },
+    )
+    assert created.status_code == 200
+    lib_id = created.json()["id"]
+    patched = client.patch(
+        f"/api/rnaseq/libraries/{lib_id}",
+        json={"status": "sequenced", "pooling_date": "2026-12-20", "sequenced_reads": 9200000},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["status"] == "sequenced"
+    assert patched.json()["sequenced_reads"] == 9200000
+
+    # Briefing and CSV export (including token-authenticated download for desktop wrappers)
+    brief = client.get("/api/briefing").json()
+    assert brief["rnaseq_counts"]["total"] == 6
+    ics_tok = admin["ics_token"]
+    client.cookies.clear()
+    csv_resp = client.get(f"/api/rnaseq/export.csv?project_slug=Unknown_Primary&token={ics_tok}")
+    assert csv_resp.status_code == 200
+    assert "250010_01_10A_EPI" in csv_resp.text
+
+    # Re-login and delete test library
+    client.post("/api/auth/login", json={"username": "alice", "password": "secret123"})
+    assert client.delete(f"/api/rnaseq/libraries/{lib_id}").status_code == 200

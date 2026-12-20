@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import os
 import subprocess
@@ -15,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, markdown_sop, sync
 
-APP_VERSION = "0.4.2"
+APP_VERSION = "0.5.0"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -140,7 +141,7 @@ def _extract_request_user(request: Request) -> dict[str, Any] | None:
         user = auth.get_user_by_session(raw_tok)
         if user:
             return user
-    if request.url.path.endswith(".ics"):
+    if request.url.path.endswith((".ics", ".csv")):
         ics_tok = request.query_params.get("token", "").strip()
         if ics_tok:
             return auth.get_user_by_ics_token(ics_tok)
@@ -680,6 +681,119 @@ def api_csv_export(
         search=search or None,
     )
     fname = f"focal_lcm_{project_slug or 'all'}_{db.today_iso()}.csv"
+    return PlainTextResponse(
+        content=csv_data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+# --- RNA-Seq Libraries (LCM & BULK) ---
+
+
+@app.get("/api/rnaseq")
+def api_get_rnaseq(
+    project_slug: str | None = None,
+    lib_type: str | None = None,
+    cohort: str | None = None,
+    status_filter: str | None = None,
+    compartment: str | None = None,
+    batch_no: str | None = None,
+    search: str | None = None,
+    scope_project: str | None = None,
+):
+    return db.get_rnaseq_view(
+        project_slug=project_slug or None,
+        lib_type=lib_type or None,
+        cohort=cohort or None,
+        status_filter=status_filter or None,
+        compartment=compartment or None,
+        batch_no=batch_no or None,
+        search=search or None,
+        scope_project=scope_project or None,
+    )
+
+
+@app.post("/api/rnaseq/libraries")
+async def api_create_rnaseq_library(request: Request):
+    body = await request.json()
+    try:
+        return db.upsert_rnaseq_library(body)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.patch("/api/rnaseq/libraries/{lib_id}")
+async def api_update_rnaseq_library(lib_id: int, request: Request):
+    body = await request.json()
+    try:
+        return db.update_rnaseq_library(lib_id, body)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.delete("/api/rnaseq/libraries/{lib_id}")
+def api_delete_rnaseq_library(lib_id: int):
+    db.delete_rnaseq_library(lib_id)
+    return {"ok": True}
+
+
+@app.post("/api/rnaseq/import")
+async def api_import_rnaseq(
+    request: Request,
+    filename: str = "",
+    project_slug: str = "",
+):
+    ct = (request.headers.get("content-type") or "").lower()
+    try:
+        if "application/json" in ct:
+            body = await request.json()
+            fname = str(body.get("filename") or filename or "")
+            pslug = str(body.get("project_slug") or project_slug or "")
+            if body.get("data_b64"):
+                raw = base64.b64decode(str(body["data_b64"]))
+            else:
+                raw = str(body.get("csv_text") or "").encode("utf-8")
+        else:
+            fname = filename or request.headers.get("x-filename", "")
+            pslug = project_slug
+            raw = await request.body()
+        return sync.import_rnaseq_data(
+            data=raw,
+            filename=fname,
+            default_project_slug=pslug,
+            auto_create_projects=True,
+        )
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/rnaseq/export.csv")
+def api_export_rnaseq_csv(
+    project_slug: str | None = None,
+    lib_type: str | None = None,
+    cohort: str | None = None,
+    status_filter: str | None = None,
+    compartment: str | None = None,
+    batch_no: str | None = None,
+    search: str | None = None,
+):
+    csv_data = sync.export_rnaseq_csv(
+        project_slug=project_slug or None,
+        lib_type=lib_type or None,
+        cohort=cohort or None,
+        status_filter=status_filter or None,
+        compartment=compartment or None,
+        batch_no=batch_no or None,
+        search=search or None,
+    )
+    parts = ["focal_rnaseq"]
+    if lib_type:
+        parts.append(lib_type.lower())
+    if project_slug:
+        parts.append(project_slug)
+    parts.append(db.today_iso())
+    fname = "_".join(parts) + ".csv"
     return PlainTextResponse(
         content=csv_data,
         media_type="text/csv; charset=utf-8",

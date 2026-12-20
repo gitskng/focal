@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -15,6 +16,8 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 LCM_STATUSES = ("need", "queued", "redo", "hold", "dissected", "qc_passed", "sequenced")
 NEED_STATUSES = ("need", "queued", "redo")
 HAVE_STATUSES = ("dissected", "qc_passed", "sequenced")
+RNASEQ_STATUSES = ("sequenced", "prepped", "hold")
+RNASEQ_TYPES = ("LCM", "BULK")
 TASK_STATUSES = ("planned", "in_progress", "done", "skipped")
 EVENT_CATEGORIES = ("event", "leave", "conference", "maintenance", "holiday")
 
@@ -237,6 +240,37 @@ CREATE INDEX IF NOT EXISTS idx_tasks_date_status ON tasks(scheduled_date, status
 CREATE INDEX IF NOT EXISTS idx_blocked_events_dates ON blocked_events(start_date, end_date);
 CREATE INDEX IF NOT EXISTS idx_lcm_blocks_project ON lcm_blocks(project_slug);
 CREATE INDEX IF NOT EXISTS idx_lcm_targets_status ON lcm_targets(status);
+
+CREATE TABLE IF NOT EXISTS rnaseq_libraries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_slug TEXT NOT NULL REFERENCES projects(slug) ON DELETE CASCADE,
+    cohort TEXT NOT NULL DEFAULT '',
+    stt INTEGER,
+    sample_id TEXT NOT NULL UNIQUE,
+    lib_type TEXT NOT NULL DEFAULT 'LCM',
+    input_type TEXT NOT NULL DEFAULT 'FFPE_tissue_block_sections',
+    block_id TEXT NOT NULL,
+    block_year INTEGER,
+    compartment TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'prepped',
+    prep_date TEXT NOT NULL DEFAULT '',
+    protocol_version TEXT NOT NULL DEFAULT '',
+    batch_no TEXT NOT NULL DEFAULT '',
+    area REAL,
+    pcr_index TEXT NOT NULL DEFAULT '',
+    ts4200_pct REAL,
+    fragment_bp REAL,
+    qpcr_nm REAL,
+    pooling_date TEXT NOT NULL DEFAULT '',
+    sequenced_reads INTEGER,
+    in_analysis INTEGER NOT NULL DEFAULT 0,
+    old_id TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rnaseq_proj_type ON rnaseq_libraries(project_slug, lib_type, block_id);
+CREATE INDEX IF NOT EXISTS idx_rnaseq_status ON rnaseq_libraries(status);
 """
 
 DEFAULT_TEMPLATES = [
@@ -292,6 +326,11 @@ def init_db() -> None:
                 )
 
 
+def natural_sort_key(val: str) -> list[tuple[int, int | str, int]]:
+    parts = [p for p in re.split(r"(\d+)", (val or "").strip()) if p != ""]
+    return [(0, int(p), len(p)) if p.isdigit() else (1, p.lower(), 0) for p in parts]
+
+
 def _row_to_project(row: sqlite3.Row, funnel_live: dict[str, int] | None = None) -> dict[str, Any]:
     d = dict(row)
     d["archived"] = bool(d["archived"])
@@ -300,7 +339,23 @@ def _row_to_project(row: sqlite3.Row, funnel_live: dict[str, int] | None = None)
     d["changelog"] = json.loads(d.pop("changelog_json") or "[]")
     d["reports"] = json.loads(d.pop("reports_json", "[]") or "[]")
     d["inputs"] = json.loads(d.pop("inputs_json", "{}") or "{}")
-    live = funnel_live or {"blocks": 0, "dissected": 0, "qc_passed": 0, "sequenced": 0, "need_targets": 0, "queued_targets": 0}
+    default_live = {
+        "blocks": 0,
+        "dissected": 0,
+        "qc_passed": 0,
+        "sequenced": 0,
+        "analyzed": 0,
+        "need_targets": 0,
+        "queued_targets": 0,
+        "libraries_total": 0,
+        "libraries_lcm": 0,
+        "libraries_bulk": 0,
+        "libraries_sequenced": 0,
+        "libraries_prepped": 0,
+        "libraries_hold": 0,
+        "libraries_analyzed": 0,
+    }
+    live = {**default_live, **(funnel_live or {})}
     d["funnel_overrides"] = overrides
     d["funnel_live"] = live
     d["funnel"] = {
@@ -308,24 +363,45 @@ def _row_to_project(row: sqlite3.Row, funnel_live: dict[str, int] | None = None)
         "dissected": overrides.get("dissected") if overrides.get("dissected") is not None else live["dissected"],
         "qc_passed": overrides.get("qc_passed") if overrides.get("qc_passed") is not None else live["qc_passed"],
         "sequenced": overrides.get("sequenced") if overrides.get("sequenced") is not None else live["sequenced"],
-        "analyzed": overrides.get("analyzed") if overrides.get("analyzed") is not None else 0,
+        "analyzed": overrides.get("analyzed") if overrides.get("analyzed") is not None else live["analyzed"],
         "need_targets": live["need_targets"],
         "queued_targets": live["queued_targets"],
+        "libraries_total": live["libraries_total"],
+        "libraries_lcm": live["libraries_lcm"],
+        "libraries_bulk": live["libraries_bulk"],
+        "libraries_sequenced": live["libraries_sequenced"],
+        "libraries_prepped": live["libraries_prepped"],
+        "libraries_hold": live["libraries_hold"],
+        "libraries_analyzed": live["libraries_analyzed"],
     }
     return d
 
 
 def compute_project_funnels(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
-    out: dict[str, dict[str, int]] = {}
-    for row in conn.execute("SELECT project_slug, COUNT(*) AS c FROM lcm_blocks GROUP BY project_slug"):
-        out[row["project_slug"]] = {
-            "blocks": row["c"],
+    def _empty() -> dict[str, int]:
+        return {
+            "blocks": 0,
             "dissected": 0,
             "qc_passed": 0,
             "sequenced": 0,
+            "analyzed": 0,
             "need_targets": 0,
             "queued_targets": 0,
+            "libraries_total": 0,
+            "libraries_lcm": 0,
+            "libraries_bulk": 0,
+            "libraries_sequenced": 0,
+            "libraries_prepped": 0,
+            "libraries_hold": 0,
+            "libraries_analyzed": 0,
         }
+
+    out: dict[str, dict[str, int]] = {}
+    for row in conn.execute("SELECT project_slug, COUNT(*) AS c FROM lcm_blocks GROUP BY project_slug"):
+        info = _empty()
+        info["blocks"] = row["c"]
+        out[row["project_slug"]] = info
+
     sql = """
         SELECT b.project_slug, b.id AS block_id, t.status
         FROM lcm_blocks b
@@ -335,7 +411,7 @@ def compute_project_funnels(conn: sqlite3.Connection) -> dict[str, dict[str, int
     for r in conn.execute(sql):
         ps = r["project_slug"]
         st = r["status"]
-        info = out.setdefault(ps, {"blocks": 0, "dissected": 0, "qc_passed": 0, "sequenced": 0, "need_targets": 0, "queued_targets": 0})
+        info = out.setdefault(ps, _empty())
         if st in NEED_STATUSES:
             info["need_targets"] += 1
         if st in ("queued", "redo"):
@@ -350,6 +426,63 @@ def compute_project_funnels(conn: sqlite3.Connection) -> dict[str, dict[str, int
             info["qc_passed"] += 1
         if "sequenced" in statuses:
             info["sequenced"] += 1
+
+    # Fold in rnaseq_libraries counts (and drive block funnel when project tracks RNA-Seq libraries)
+    rna_blocks: dict[str, dict[str, dict[str, bool]]] = {}
+    for r in conn.execute(
+        """
+        SELECT project_slug, block_id, lib_type, status,
+               ts4200_pct, fragment_bp, qpcr_nm, in_analysis
+        FROM rnaseq_libraries
+        """
+    ):
+        ps = r["project_slug"]
+        info = out.setdefault(ps, _empty())
+        st = r["status"]
+        lt = r["lib_type"]
+        ana = bool(r["in_analysis"])
+        has_qc = (
+            st == "sequenced"
+            or r["ts4200_pct"] is not None
+            or r["fragment_bp"] is not None
+            or r["qpcr_nm"] is not None
+        )
+        info["libraries_total"] += 1
+        if lt == "BULK":
+            info["libraries_bulk"] += 1
+        else:
+            info["libraries_lcm"] += 1
+        if st == "sequenced":
+            info["libraries_sequenced"] += 1
+        elif st == "prepped":
+            info["libraries_prepped"] += 1
+        elif st == "hold":
+            info["libraries_hold"] += 1
+        if ana:
+            info["libraries_analyzed"] += 1
+
+        bstate = rna_blocks.setdefault(ps, {}).setdefault(
+            r["block_id"],
+            {"prepped": False, "qc": False, "seq": False, "ana": False},
+        )
+        bstate["prepped"] = True
+        if has_qc and st != "hold":
+            bstate["qc"] = True
+        if st == "sequenced":
+            bstate["seq"] = True
+            bstate["qc"] = True
+        if ana:
+            bstate["ana"] = True
+
+    for ps, bmap in rna_blocks.items():
+        info = out[ps]
+        if info["blocks"] == 0:
+            info["blocks"] = len(bmap)
+            info["dissected"] = sum(1 for v in bmap.values() if v["prepped"])
+            info["qc_passed"] = sum(1 for v in bmap.values() if v["qc"])
+            info["sequenced"] = sum(1 for v in bmap.values() if v["seq"])
+        info["analyzed"] = max(info["analyzed"], sum(1 for v in bmap.values() if v["ana"]))
+
     return out
 
 
@@ -707,6 +840,423 @@ def get_lcm_matrix(
             "blocks": filtered_blocks,
             "summary": summary,
         }
+
+
+# --- RNA-Seq Libraries (LCM & BULK) ---
+
+
+def _clean_opt_float(val: Any) -> float | None:
+    if val in (None, ""):
+        return None
+    s = str(val).strip()
+    if not s or s.upper() in ("NA", "N/A", "#N/A", "BULK", "-"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _clean_opt_int(val: Any) -> int | None:
+    if val in (None, ""):
+        return None
+    s = str(val).strip()
+    if not s or s.upper() in ("NA", "N/A", "#N/A", "-"):
+        return None
+    try:
+        return int(round(float(s)))
+    except ValueError:
+        return None
+
+
+def _row_to_rnaseq_lib(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["in_analysis"] = bool(d.get("in_analysis"))
+    return d
+
+
+def upsert_rnaseq_library(fields: dict[str, Any]) -> dict[str, Any]:
+    project_slug = str(fields.get("project_slug") or "").strip()
+    sample_id = str(fields.get("sample_id") or "").strip()
+    block_id = str(fields.get("block_id") or "").strip()
+    if not project_slug:
+        raise ValueError("project_slug is required")
+    if not sample_id:
+        raise ValueError("sample_id is required")
+    if not block_id or "/" in block_id or "\\" in block_id:
+        raise ValueError("Valid de-identified block_id is required")
+
+    raw_type = str(fields.get("lib_type") or "").strip().upper()
+    input_type = str(fields.get("input_type") or "").strip()
+    if raw_type not in RNASEQ_TYPES:
+        raw_type = "BULK" if input_type == "pre_isolated_RNA" else "LCM"
+    if not input_type:
+        input_type = "pre_isolated_RNA" if raw_type == "BULK" else "FFPE_tissue_block_sections"
+
+    raw_comp = str(fields.get("compartment") or "").strip().upper()
+    if raw_type == "BULK" and raw_comp in ("", "NA"):
+        compartment = "BULK"
+    else:
+        compartment = raw_comp or ("BULK" if raw_type == "BULK" else "ROI")
+
+    status = str(fields.get("status") or "").strip().lower()
+    pooling_date = str(fields.get("pooling_date") or "").strip()
+    if pooling_date.upper() == "NA":
+        pooling_date = ""
+        if not status:
+            status = "hold"
+    if not status:
+        status = "sequenced" if pooling_date else "prepped"
+    if status not in RNASEQ_STATUSES:
+        raise ValueError(f"status must be one of {', '.join(RNASEQ_STATUSES)}")
+
+    cohort = str(fields.get("cohort") or "").strip().upper()
+    stt = _clean_opt_int(fields.get("stt"))
+    if stt is None and len(sample_id) >= 6 and sample_id[:6].isdigit():
+        stt = int(sample_id[:6])
+
+    ts = now_iso()
+    with connect() as conn:
+        proj = conn.execute("SELECT slug FROM projects WHERE slug = ?", (project_slug,)).fetchone()
+        if not proj:
+            raise KeyError(f"Unknown project: {project_slug}")
+
+        conn.execute(
+            """
+            INSERT INTO rnaseq_libraries (
+                project_slug, cohort, stt, sample_id, lib_type, input_type,
+                block_id, block_year, compartment, status, prep_date,
+                protocol_version, batch_no, area, pcr_index, ts4200_pct,
+                fragment_bp, qpcr_nm, pooling_date, sequenced_reads,
+                in_analysis, old_id, notes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sample_id) DO UPDATE SET
+                project_slug=excluded.project_slug,
+                cohort=excluded.cohort,
+                stt=excluded.stt,
+                lib_type=excluded.lib_type,
+                input_type=excluded.input_type,
+                block_id=excluded.block_id,
+                block_year=excluded.block_year,
+                compartment=excluded.compartment,
+                status=excluded.status,
+                prep_date=excluded.prep_date,
+                protocol_version=excluded.protocol_version,
+                batch_no=excluded.batch_no,
+                area=excluded.area,
+                pcr_index=excluded.pcr_index,
+                ts4200_pct=excluded.ts4200_pct,
+                fragment_bp=excluded.fragment_bp,
+                qpcr_nm=excluded.qpcr_nm,
+                pooling_date=excluded.pooling_date,
+                sequenced_reads=COALESCE(excluded.sequenced_reads, rnaseq_libraries.sequenced_reads),
+                in_analysis=excluded.in_analysis,
+                old_id=CASE WHEN excluded.old_id != '' THEN excluded.old_id ELSE rnaseq_libraries.old_id END,
+                notes=CASE WHEN excluded.notes != '' THEN excluded.notes ELSE rnaseq_libraries.notes END,
+                updated_at=excluded.updated_at
+            """,
+            (
+                project_slug,
+                cohort,
+                stt,
+                sample_id,
+                raw_type,
+                input_type,
+                block_id,
+                _clean_opt_int(fields.get("block_year")),
+                compartment,
+                status,
+                str(fields.get("prep_date") or "").strip(),
+                str(fields.get("protocol_version") or "").strip(),
+                str(fields.get("batch_no") or "").strip(),
+                _clean_opt_float(fields.get("area")),
+                str(fields.get("pcr_index") or "").strip(),
+                _clean_opt_float(fields.get("ts4200_pct")),
+                _clean_opt_float(fields.get("fragment_bp")),
+                _clean_opt_float(fields.get("qpcr_nm")),
+                pooling_date,
+                _clean_opt_int(fields.get("sequenced_reads")),
+                1 if fields.get("in_analysis") else 0,
+                str(fields.get("old_id") or "").strip(),
+                str(fields.get("notes") or "").strip(),
+                ts,
+            ),
+        )
+        row = conn.execute(
+            """
+            SELECT l.*, p.name AS project_name
+            FROM rnaseq_libraries l
+            JOIN projects p ON p.slug = l.project_slug
+            WHERE l.sample_id = ?
+            """,
+            (sample_id,),
+        ).fetchone()
+        assert row is not None
+        return _row_to_rnaseq_lib(row)
+
+
+def update_rnaseq_library(lib_id: int, fields: dict[str, Any]) -> dict[str, Any]:
+    with connect() as conn:
+        existing = conn.execute("SELECT * FROM rnaseq_libraries WHERE id = ?", (lib_id,)).fetchone()
+        if not existing:
+            raise KeyError(f"Unknown library id: {lib_id}")
+        updates: dict[str, Any] = {"updated_at": now_iso()}
+
+        if "project_slug" in fields and fields["project_slug"]:
+            ps = str(fields["project_slug"]).strip()
+            if not conn.execute("SELECT slug FROM projects WHERE slug = ?", (ps,)).fetchone():
+                raise KeyError(f"Unknown project: {ps}")
+            updates["project_slug"] = ps
+        if "sample_id" in fields and fields["sample_id"] is not None:
+            sid = str(fields["sample_id"]).strip()
+            if not sid:
+                raise ValueError("sample_id cannot be empty")
+            updates["sample_id"] = sid
+        if "block_id" in fields and fields["block_id"] is not None:
+            bid = str(fields["block_id"]).strip()
+            if not bid or "/" in bid or "\\" in bid:
+                raise ValueError("Valid de-identified block_id is required")
+            updates["block_id"] = bid
+        if "lib_type" in fields and fields["lib_type"]:
+            lt = str(fields["lib_type"]).strip().upper()
+            if lt not in RNASEQ_TYPES:
+                raise ValueError(f"lib_type must be one of {', '.join(RNASEQ_TYPES)}")
+            updates["lib_type"] = lt
+            updates["input_type"] = "pre_isolated_RNA" if lt == "BULK" else "FFPE_tissue_block_sections"
+        if "compartment" in fields and fields["compartment"] is not None:
+            comp = str(fields["compartment"]).strip().upper()
+            eff_lt = updates.get("lib_type", existing["lib_type"])
+            updates["compartment"] = "BULK" if (eff_lt == "BULK" and comp in ("", "NA")) else (comp or "ROI")
+        if "status" in fields and fields["status"]:
+            st = str(fields["status"]).strip().lower()
+            if st not in RNASEQ_STATUSES:
+                raise ValueError(f"status must be one of {', '.join(RNASEQ_STATUSES)}")
+            updates["status"] = st
+        for str_key in ("cohort", "prep_date", "protocol_version", "batch_no", "pcr_index", "pooling_date", "old_id", "notes"):
+            if str_key in fields and fields[str_key] is not None:
+                val = str(fields[str_key]).strip()
+                updates[str_key] = val.upper() if str_key == "cohort" else val
+        for int_key in ("stt", "block_year", "sequenced_reads"):
+            if int_key in fields:
+                updates[int_key] = _clean_opt_int(fields[int_key])
+        for flt_key in ("area", "ts4200_pct", "fragment_bp", "qpcr_nm"):
+            if flt_key in fields:
+                updates[flt_key] = _clean_opt_float(fields[flt_key])
+        if "in_analysis" in fields and fields["in_analysis"] is not None:
+            updates["in_analysis"] = 1 if bool(fields["in_analysis"]) else 0
+
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        conn.execute(f"UPDATE rnaseq_libraries SET {set_clause} WHERE id = ?", (*updates.values(), lib_id))
+        row = conn.execute(
+            """
+            SELECT l.*, p.name AS project_name
+            FROM rnaseq_libraries l
+            JOIN projects p ON p.slug = l.project_slug
+            WHERE l.id = ?
+            """,
+            (lib_id,),
+        ).fetchone()
+        assert row is not None
+        return _row_to_rnaseq_lib(row)
+
+
+def delete_rnaseq_library(lib_id: int) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM rnaseq_libraries WHERE id = ?", (lib_id,))
+
+
+def get_rnaseq_view(
+    project_slug: str | None = None,
+    lib_type: str | None = None,
+    cohort: str | None = None,
+    status_filter: str | None = None,
+    compartment: str | None = None,
+    batch_no: str | None = None,
+    search: str | None = None,
+    scope_project: str | None = None,
+) -> dict[str, Any]:
+    norm_type = (lib_type or "").strip().upper()
+    if norm_type not in ("LCM", "BULK", "ALL"):
+        norm_type = ""
+    norm_proj = (scope_project or project_slug or "").strip()
+    norm_cohort = (cohort or "").strip().upper()
+    norm_status = (status_filter or "").strip().lower()
+    norm_comp = (compartment or "").strip().upper()
+    norm_batch = (batch_no or "").strip().lower()
+    q = (search or "").strip().lower()
+
+    with connect() as conn:
+        # Base rows: when embedded in a project (scope_project set), restrict universe to that project;
+        # otherwise include all non-archived projects (or the explicitly selected project even if archived).
+        if scope_project:
+            rows = conn.execute(
+                """
+                SELECT l.*, p.name AS project_name
+                FROM rnaseq_libraries l
+                JOIN projects p ON p.slug = l.project_slug
+                WHERE l.project_slug = ?
+                """,
+                (scope_project,),
+            ).fetchall()
+            proj_meta = conn.execute(
+                "SELECT slug, name FROM projects WHERE slug = ?",
+                (scope_project,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT l.*, p.name AS project_name
+                FROM rnaseq_libraries l
+                JOIN projects p ON p.slug = l.project_slug
+                WHERE p.archived = 0 OR l.project_slug = ?
+                """,
+                (norm_proj,),
+            ).fetchall()
+            proj_meta = conn.execute(
+                "SELECT slug, name FROM projects WHERE archived = 0 ORDER BY name ASC"
+            ).fetchall()
+
+    all_libs = [_row_to_rnaseq_lib(r) for r in rows]
+
+    # 1. Level-1 Type counts (LCM vs BULK)
+    type_counts = {"LCM": 0, "BULK": 0, "ALL": len(all_libs)}
+    for item in all_libs:
+        if item["lib_type"] in ("LCM", "BULK"):
+            type_counts[item["lib_type"]] += 1
+
+    active_type = norm_type if norm_type in ("LCM", "BULK") else ""
+    after_type = [x for x in all_libs if not active_type or x["lib_type"] == active_type]
+
+    # 2. Level-2 Project counts (for the active type)
+    total_by_proj_all_types: dict[str, int] = {}
+    for item in all_libs:
+        total_by_proj_all_types[item["project_slug"]] = total_by_proj_all_types.get(item["project_slug"], 0) + 1
+
+    type_by_proj: dict[str, int] = {}
+    for item in after_type:
+        type_by_proj[item["project_slug"]] = type_by_proj.get(item["project_slug"], 0) + 1
+
+    project_counts: list[dict[str, Any]] = []
+    for pm in proj_meta:
+        ps = pm["slug"]
+        tot_all = total_by_proj_all_types.get(ps, 0)
+        cnt_t = type_by_proj.get(ps, 0)
+        if tot_all > 0 or ps == norm_proj:
+            project_counts.append(
+                {
+                    "slug": ps,
+                    "name": pm["name"],
+                    "count": cnt_t,
+                    "total_all_types": tot_all,
+                }
+            )
+    # Order projects with libraries descending by count for active type, then alphabetically
+    project_counts.sort(key=lambda x: (-x["count"], -x["total_all_types"], x["name"].lower()))
+
+    after_proj = [x for x in after_type if not norm_proj or x["project_slug"] == norm_proj]
+
+    # 3. Level-2b Cohort counts (e.g. Unknown_Primary -> HNSCCUP vs TONSIL)
+    cohort_map: dict[str, int] = {}
+    for item in after_proj:
+        c = item["cohort"]
+        if c:
+            cohort_map[c] = cohort_map.get(c, 0) + 1
+    cohort_counts = (
+        [{"cohort": k, "count": v} for k, v in sorted(cohort_map.items(), key=lambda kv: (-kv[1], kv[0]))]
+        if len(cohort_map) > 1
+        else []
+    )
+    valid_cohorts = {c["cohort"] for c in cohort_counts}
+    eff_cohort = norm_cohort if norm_cohort in valid_cohorts else ""
+    after_cohort = [x for x in after_proj if not eff_cohort or x["cohort"] == eff_cohort]
+
+    # 4. Status counts (sequenced / prepped / hold)
+    status_counts = {"all": len(after_cohort), "sequenced": 0, "prepped": 0, "hold": 0, "in_analysis": 0}
+    for item in after_cohort:
+        st = item["status"]
+        if st in status_counts:
+            status_counts[st] += 1
+        if item["in_analysis"]:
+            status_counts["in_analysis"] += 1
+
+    if norm_status == "in_analysis":
+        after_status = [x for x in after_cohort if x["in_analysis"]]
+    elif norm_status in RNASEQ_STATUSES:
+        after_status = [x for x in after_cohort if x["status"] == norm_status]
+    else:
+        after_status = after_cohort
+
+    # 5. Compartment breakdown (before compartment chip filter so legend stays visible)
+    comp_map: dict[str, int] = {}
+    for item in after_status:
+        comp = item["compartment"] or ("BULK" if item["lib_type"] == "BULK" else "ROI")
+        comp_map[comp] = comp_map.get(comp, 0) + 1
+    compartment_counts = [
+        {"compartment": k, "count": v}
+        for k, v in sorted(comp_map.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    filtered: list[dict[str, Any]] = []
+    for item in after_status:
+        if norm_comp and item["compartment"].upper() != norm_comp:
+            continue
+        if norm_batch and item["batch_no"].lower() != norm_batch:
+            continue
+        if q:
+            hay = " ".join(
+                [
+                    item["sample_id"],
+                    str(item["stt"] or ""),
+                    item["block_id"],
+                    item["compartment"],
+                    item["cohort"],
+                    item["project_slug"],
+                    item.get("project_name") or "",
+                    f"b{item['batch_no']}" if item["batch_no"] else "",
+                    item["batch_no"],
+                    item["pooling_date"],
+                    item["prep_date"],
+                    item["old_id"],
+                    item["notes"],
+                ]
+            ).lower()
+            if q not in hay:
+                continue
+        filtered.append(item)
+
+    # Natural sort by block_id within each project (or project_name -> block_id when viewing All Projects)
+    if norm_proj:
+        filtered.sort(
+            key=lambda x: (
+                natural_sort_key(x["block_id"]),
+                x["compartment"],
+                x["stt"] if x["stt"] is not None else 0,
+                x["sample_id"],
+            )
+        )
+    else:
+        filtered.sort(
+            key=lambda x: (
+                (x.get("project_name") or x["project_slug"]).lower(),
+                natural_sort_key(x["block_id"]),
+                x["compartment"],
+                x["stt"] if x["stt"] is not None else 0,
+                x["sample_id"],
+            )
+        )
+
+    distinct_blocks = len({(x["project_slug"], x["block_id"]) for x in filtered})
+
+    return {
+        "libraries": filtered,
+        "total_matching": len(filtered),
+        "block_count": distinct_blocks,
+        "type_counts": type_counts,
+        "project_counts": project_counts,
+        "cohort_counts": cohort_counts,
+        "status_counts": status_counts,
+        "compartment_counts": compartment_counts,
+    }
 
 
 # --- Templates, Experiments & Tasks ---
@@ -1277,6 +1827,23 @@ def get_briefing() -> dict[str, Any]:
                 """
             ).fetchone()
         )
+        rnaseq_counts = dict(
+            conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN l.lib_type = 'LCM' THEN 1 ELSE 0 END), 0) AS lcm,
+                    COALESCE(SUM(CASE WHEN l.lib_type = 'BULK' THEN 1 ELSE 0 END), 0) AS bulk,
+                    COALESCE(SUM(CASE WHEN l.status = 'sequenced' THEN 1 ELSE 0 END), 0) AS sequenced,
+                    COALESCE(SUM(CASE WHEN l.status = 'prepped' THEN 1 ELSE 0 END), 0) AS prepped,
+                    COALESCE(SUM(CASE WHEN l.status = 'hold' THEN 1 ELSE 0 END), 0) AS hold,
+                    COALESCE(SUM(CASE WHEN l.in_analysis = 1 THEN 1 ELSE 0 END), 0) AS in_analysis
+                FROM rnaseq_libraries l
+                JOIN projects p ON p.slug = l.project_slug
+                WHERE p.archived = 0
+                """
+            ).fetchone()
+        )
     today = today_iso()
     active_runs = list_protocol_runs(active_only=True)
     today_events = [e for e in list_events() if e["start_date"] <= today <= e["end_date"]]
@@ -1288,5 +1855,6 @@ def get_briefing() -> dict[str, Any]:
         "blockers": blockers,
         "lcm_counts": counts,
         "lcm_priority": queued_lcm,
+        "rnaseq_counts": rnaseq_counts,
         "active_runs": active_runs,
     }
