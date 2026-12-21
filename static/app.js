@@ -73,6 +73,33 @@
     if (v >= 1e3) return `${Math.round(v / 1e3)}K`;
     return String(Math.round(v));
   }
+
+  function shortAreaLabel(area) {
+    const up = String(area || "").trim().toUpperCase();
+    return up === "EPITHELIAL" ? "EPI" : up;
+  }
+
+  function formatDissectionQueueText(qObj, areaOrder = []) {
+    if (!qObj || typeof qObj !== "object") return "";
+    const orderMap = new Map(areaOrder.map((c, idx) => [c, idx]));
+    const entries = Object.entries(qObj)
+      .filter(([, v]) => Number(v) > 0)
+      .sort(([a], [b]) => {
+        const ia = orderMap.has(a) ? orderMap.get(a) : 999;
+        const ib = orderMap.has(b) ? orderMap.get(b) : 999;
+        return ia !== ib ? ia - ib : a.localeCompare(b);
+      });
+    return entries.map(([area, cnt]) => `${cnt} ${shortAreaLabel(area)}`).join(", ");
+  }
+
+  function closeDissectPopover() {
+    const pop = $("#dissect-pop");
+    if (pop && !pop.hidden) {
+      pop.hidden = true;
+      pop.innerHTML = "";
+      pop.dataset.blockId = "";
+    }
+  }
   const QUICK_CYCLE = ["need", "queued", "dissected", "qc_passed", "sequenced"];
   const NATURAL_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
   const EVENT_CAT_META = {
@@ -463,6 +490,7 @@
 
   /* --- Navigation & Chrome --- */
   function navigate(view, opts = {}) {
+    closeDissectPopover();
     const normView = view === "rnaseq" ? "lcm" : view;
     const prevProj = state.subProject;
     state.view = normView;
@@ -473,13 +501,14 @@
       state.projectRnaType = "LCM";
       state.projectRnaTypeLocked = false;
       state.projectRnaLcmView = "blocks";
-      state.projectRnaBlockFilter = "";
+      state.projectRnaBlockFilter = opts.blockFilter || "";
       state.projectExpandedBlocks = new Set();
       state.projectRnaCohort = "";
       state.projectRnaStatus = "";
       state.projectRnaComp = "";
-    } else if (opts.projectTab) {
-      state.projectTab = opts.projectTab;
+    } else {
+      if (opts.projectTab) state.projectTab = opts.projectTab;
+      if (opts.blockFilter !== undefined) state.projectRnaBlockFilter = opts.blockFilter;
     }
     if (normView !== "protocols" || !opts.keepProtocol) {
       state.subProtocol = opts.subProtocol || null;
@@ -506,9 +535,13 @@
     const rnaTotal = b.rnaseq_counts?.total || 0;
     const hasBlockers = b.blockers.length > 0;
 
+    const queuedPatientsTotal = (b.dissection_queue || []).reduce((acc, g) => acc + (g.patient_count || 0), 0);
+    const expBadgeCount = state.experiments.length + queuedPatientsTotal;
+
     $("#cnt-today").textContent = openToday || "";
     $("#cnt-today").className = `nav-cnt ${openToday ? "accent" : ""}`;
-    $("#cnt-experiments").textContent = state.experiments.length || "";
+    $("#cnt-experiments").textContent = expBadgeCount || "";
+    $("#cnt-experiments").className = `nav-cnt ${queuedPatientsTotal ? "accent" : ""}`;
     $("#cnt-projects").textContent = hasBlockers ? `${b.blockers.length} !` : activeProjects().length || "";
     $("#cnt-projects").className = `nav-cnt ${hasBlockers ? "warn" : ""}`;
     $("#cnt-lcm").textContent = rnaTotal ? rnaTotal.toLocaleString() : "";
@@ -1089,69 +1122,190 @@
     const exps = state.experiments.filter(
       (e) => !q || `${e.title} ${e.project_slug || ""} ${e.batch_id || ""}`.toLowerCase().includes(q)
     );
+    const dqGroups = (state.briefing?.dissection_queue || []).filter((g) => {
+      if (!q) return true;
+      const hay = [
+        g.project_name,
+        g.project_slug,
+        ...(g.items || []).map((it) => `${it.block_id} ${formatDissectionQueueText(it.queue)} ${it.remark}`),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+    const totalQueuedBlocks = dqGroups.reduce((a, g) => a + g.patient_count, 0);
+    const totalQueuedCaps = dqGroups.reduce((a, g) => a + g.total_captures, 0);
     const tok = state.icsToken ? `?token=${encodeURIComponent(state.icsToken)}` : "";
+
+    const dqHtml = `
+      <div>
+        <div class="section-hdr">
+          <h2>Dissection Queue</h2>
+          <span class="section-cnt">${
+            totalQueuedBlocks
+              ? `${totalQueuedBlocks} ${totalQueuedBlocks === 1 ? "patient" : "patients"} · ${totalQueuedCaps} ${totalQueuedCaps === 1 ? "capture" : "captures"}`
+              : "0 queued"
+          }</span>
+        </div>
+        ${
+          !dqGroups.length
+            ? `<div class="input-card" style="margin-top:10px;color:var(--mute);font-size:13px">
+                No patients queued for dissection yet — select areas in any <strong>Project &rarr; Patient</strong> tab to collate them here by project.
+              </div>`
+            : `<div class="dq-proj-grid" style="margin-top:12px">
+                ${dqGroups
+                  .map((g) => {
+                    const areaChips = (g.area_totals || [])
+                      .map((at) => {
+                        const cls = compartmentColorClass(at.area);
+                        return `<span class="comp-pill ${cls}"><span class="comp-dot"></span>${at.count}&nbsp;${esc(shortAreaLabel(at.area))}</span>`;
+                      })
+                      .join("");
+                    const itemRows = (g.items || [])
+                      .map((it) => {
+                        const summaryStr = formatDissectionQueueText(it.queue);
+                        return `<div class="dq-item-row">
+                          <div style="min-width:0">
+                            <span class="dq-item-code">${esc(it.block_id)}</span>
+                            <span class="muted"> - </span>
+                            <strong>${esc(summaryStr)}</strong>
+                            ${it.remark ? `<span class="muted" style="margin-left:6px;font-size:12px">(${esc(it.remark)})</span>` : ""}
+                          </div>
+                          <button type="button" class="pat-q-clear" data-dq-done-proj="${esc(g.project_slug)}" data-dq-done-blk="${esc(it.block_id)}" title="Remove ${esc(it.block_id)} from dissection queue">&times;</button>
+                        </div>`;
+                      })
+                      .join("");
+
+                    return `<div class="dq-proj-card" data-dq-proj="${esc(g.project_slug)}">
+                      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px">
+                        <div>
+                          <strong style="font-size:15.5px">${esc(g.project_name)}</strong>
+                          <div class="row-sub">${g.patient_count} ${g.patient_count === 1 ? "patient" : "patients"} &middot; ${g.total_captures} ${g.total_captures === 1 ? "dissection" : "dissections"}</div>
+                        </div>
+                        <div style="display:flex;gap:6px;align-items:center">
+                          <button type="button" class="ghost-btn" data-dq-copy="${esc(g.project_slug)}" style="min-height:28px;padding:3px 9px;font-size:12px">Copy</button>
+                          <button type="button" class="ghost-btn" data-dq-jump="${esc(g.project_slug)}" style="min-height:28px;padding:3px 9px;font-size:12px">Open Patient &rarr;</button>
+                        </div>
+                      </div>
+                      <div style="display:flex;flex-wrap:wrap;gap:6px">${areaChips}</div>
+                      <div class="dq-item-list">${itemRows}</div>
+                    </div>`;
+                  })
+                  .join("")}
+              </div>`
+        }
+      </div>
+    `;
 
     canvas.innerHTML = `
       <div class="page-hdr">
         <div>
           <h1>Experiments</h1>
-          <p>Multi-day workflows stamped onto your schedule</p>
+          <p>Collated LCM dissection queue &amp; multi-day workflows</p>
         </div>
         <button type="button" class="ghost-btn" id="btn-tpl-sheet">Workflow Templates (${state.templates.length})</button>
       </div>
 
-      ${
-        !exps.length
-          ? `<div class="empty">
-              <strong>No active multi-day experiments</strong>
-              Click "New Experiment" in the top bar to schedule a multi-day workflow.
-            </div>`
-          : `<div style="display:flex;flex-direction:column;gap:14px">
-              ${exps
-                .map((e) => {
-                  const done = e.tasks.filter((t) => t.status === "done").length;
-                  return `
-                  <div class="proj-card" style="cursor:default" data-eid="${e.id}">
-                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-                      <div style="flex:1;min-width:200px">
-                        <strong style="font-size:16px">${esc(e.title)}</strong>
-                        <div class="row-sub">
-                          ${e.project_slug ? `${esc(e.project_slug.replace(/_/g, " "))}  ·  ` : ""}
-                          ${e.batch_id ? `Batch ${esc(e.batch_id)}  ·  ` : ""}
-                          ${done} of ${e.tasks.length} steps complete
-                        </div>
-                      </div>
-                      <button type="button" class="ghost-btn" data-eact="back" title="Shift open steps -1 day">−1 day</button>
-                      <button type="button" class="ghost-btn" data-eact="fwd" title="Shift open steps +1 day">+1 day</button>
-                      <a class="ghost-btn" href="/api/experiments/${e.id}/calendar.ics${tok}" download style="text-decoration:none">.ics</a>
-                      <button type="button" class="mini-btn" data-eact="del" title="Delete experiment"><svg class="icon"><use href="#i-trash" /></svg></button>
-                    </div>
-                    <div class="list-rows" style="border-top:1px solid var(--line);padding-top:8px">
-                      ${e.tasks
-                        .map(
-                          (t) => {
-                            const tConf = t.status !== "done" && t.status !== "skipped" ? eventsOnDate(t.scheduled_date) : [];
-                            return `
-                        <div class="list-row ${t.status === "done" ? "done" : ""}" data-etask="${t.id}">
-                          <input type="checkbox" class="row-check" ${t.status === "done" ? "checked" : ""} />
-                          <div class="row-main">
-                            <div class="row-title">${esc(t.title)}</div>
-                            <div class="row-sub">${esc(niceDate(t.scheduled_date))}${t.start_time ? ` · ${esc(t.start_time)}` : ""} · ${t.duration_min}m</div>
+      ${dqHtml}
+
+      <div>
+        <div class="section-hdr">
+          <h2>Scheduled Workflows</h2>
+          <span class="section-cnt">${exps.length}</span>
+        </div>
+        ${
+          !exps.length
+            ? `<div class="empty" style="padding:28px 16px">
+                <strong>No active multi-day experiments</strong>
+                Click "New Experiment" in the top bar to schedule a multi-day workflow.
+              </div>`
+            : `<div style="display:flex;flex-direction:column;gap:14px;margin-top:12px">
+                ${exps
+                  .map((e) => {
+                    const done = e.tasks.filter((t) => t.status === "done").length;
+                    return `
+                    <div class="dq-proj-card" style="cursor:default" data-eid="${e.id}">
+                      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                        <div style="flex:1;min-width:200px">
+                          <strong style="font-size:16px">${esc(e.title)}</strong>
+                          <div class="row-sub">
+                            ${e.project_slug ? `${esc(e.project_slug.replace(/_/g, " "))}  ·  ` : ""}
+                            ${e.batch_id ? `Batch ${esc(e.batch_id)}  ·  ` : ""}
+                            ${done} of ${e.tasks.length} steps complete
                           </div>
-                          ${tConf.length ? `<span class="chip rose" title="Blocked: ${esc(tConf.map((c) => c.title).join(", "))}">⊘ ${esc(tConf[0].title)}</span>` : ""}
-                        </div>`;
-                          }
-                        )
-                        .join("")}
-                    </div>
-                  </div>`;
-                })
-                .join("")}
-            </div>`
-      }
+                        </div>
+                        <button type="button" class="ghost-btn" data-eact="back" title="Shift open steps -1 day">−1 day</button>
+                        <button type="button" class="ghost-btn" data-eact="fwd" title="Shift open steps +1 day">+1 day</button>
+                        <a class="ghost-btn" href="/api/experiments/${e.id}/calendar.ics${tok}" download style="text-decoration:none">.ics</a>
+                        <button type="button" class="mini-btn" data-eact="del" title="Delete experiment"><svg class="icon"><use href="#i-trash" /></svg></button>
+                      </div>
+                      <div class="list-rows" style="border-top:1px solid var(--line);padding-top:8px">
+                        ${e.tasks
+                          .map(
+                            (t) => {
+                              const tConf = t.status !== "done" && t.status !== "skipped" ? eventsOnDate(t.scheduled_date) : [];
+                              return `
+                          <div class="list-row ${t.status === "done" ? "done" : ""}" data-etask="${t.id}">
+                            <input type="checkbox" class="row-check" ${t.status === "done" ? "checked" : ""} />
+                            <div class="row-main">
+                              <div class="row-title">${esc(t.title)}</div>
+                              <div class="row-sub">${esc(niceDate(t.scheduled_date))}${t.start_time ? ` · ${esc(t.start_time)}` : ""} · ${t.duration_min}m</div>
+                            </div>
+                            ${tConf.length ? `<span class="chip rose" title="Blocked: ${esc(tConf.map((c) => c.title).join(", "))}">⊘ ${esc(tConf[0].title)}</span>` : ""}
+                          </div>`;
+                            }
+                          )
+                          .join("")}
+                      </div>
+                    </div>`;
+                  })
+                  .join("")}
+              </div>`
+        }
+      </div>
     `;
 
     canvas.querySelector("#btn-tpl-sheet").addEventListener("click", openTemplatesSheet);
+
+    canvas.querySelectorAll("[data-dq-jump]").forEach((btn) =>
+      btn.addEventListener("click", () =>
+        navigate("projects", { subProject: btn.dataset.dqJump, projectTab: "lcm", blockFilter: "queued" })
+      )
+    );
+
+    canvas.querySelectorAll("[data-dq-copy]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const g = (state.briefing?.dissection_queue || []).find((x) => x.project_slug === btn.dataset.dqCopy);
+        if (!g) return;
+        const lines = [
+          `${g.project_name} (${g.patient_count} patients · ${g.total_captures} dissections)`,
+          ...(g.items || []).map((it) => `${it.block_id} - ${formatDissectionQueueText(it.queue)}`),
+        ].join("\n");
+        try {
+          await navigator.clipboard.writeText(lines);
+          toast("Copied collated dissection list");
+        } catch (_) {
+          toast("Copy unavailable in this browser");
+        }
+      })
+    );
+
+    canvas.querySelectorAll("[data-dq-done-blk]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const pslug = btn.dataset.dqDoneProj;
+        const bid = btn.dataset.dqDoneBlk;
+        const res = await api("/api/rnaseq/blocks", {
+          method: "PUT",
+          body: { project_slug: pslug, block_id: bid, dissection_queue: {} },
+        });
+        if (res.collated_queue && state.briefing) {
+          state.briefing.dissection_queue = res.collated_queue;
+        }
+        renderChrome();
+        renderCanvas();
+        toast(`Cleared ${bid} from dissection queue`);
+      })
+    );
 
     canvas.querySelectorAll("[data-eid]").forEach((card) => {
       const eid = Number(card.dataset.eid);
@@ -1697,6 +1851,212 @@
     return `<span class="chip ${cls}">${esc(pt)}</span>`;
   }
 
+  function projectSelectableAreas(proj, sum) {
+    const cols = sum?.compartment_columns?.length
+      ? sum.compartment_columns
+      : [...(sum?.compartments || []), "BULK"];
+    const lcm = cols.filter((c) => c !== "BULK");
+    if (lcm.length) return lcm;
+    const pComps = (proj?.compartments || []).map((c) => String(c).toUpperCase()).filter((c) => c && c !== "BULK");
+    return pComps.length ? pComps : ["EPITHELIAL", "STROMAL"];
+  }
+
+  function buildPatientQueueCellHtml(pat, areaOrder) {
+    const dq = pat.dissection_queue || {};
+    const orderMap = new Map(areaOrder.map((c, idx) => [c, idx]));
+    const entries = Object.entries(dq)
+      .filter(([, cnt]) => Number(cnt) > 0)
+      .sort(([a], [b]) => {
+        const ia = orderMap.has(a) ? orderMap.get(a) : 999;
+        const ib = orderMap.has(b) ? orderMap.get(b) : 999;
+        return ia !== ib ? ia - ib : a.localeCompare(b);
+      });
+    if (!entries.length) {
+      return `<button type="button" class="pat-q-add" data-q-open="${esc(pat.block_id)}">+ Queue</button>`;
+    }
+    const pills = entries
+      .map(([area, cnt]) => {
+        const cls = compartmentColorClass(area);
+        return `<span class="comp-pill ${cls}"><span class="comp-dot"></span>${cnt}&nbsp;${esc(shortAreaLabel(area))}</span>`;
+      })
+      .join("");
+    return `<div class="pat-q-wrap">
+      <button type="button" class="pat-q-edit" data-q-open="${esc(pat.block_id)}" title="Edit queued dissection areas for ${esc(pat.block_id)}">${pills}</button>
+      <button type="button" class="pat-q-clear" data-q-clear="${esc(pat.block_id)}" title="Remove ${esc(pat.block_id)} from dissection queue">&times;</button>
+    </div>`;
+  }
+
+  function openDissectPopover(anchorEl, proj, pat, allBlocks, root, baseAreas) {
+    const pop = $("#dissect-pop");
+    if (!pop) return;
+    if (!pop.hidden && pop.dataset.blockId === pat.block_id) {
+      closeDissectPopover();
+      return;
+    }
+
+    const persistQueue = async (nextQ) => {
+      const cleaned = {};
+      for (const [k, v] of Object.entries(nextQ)) {
+        const area = String(k || "").trim().toUpperCase();
+        const cnt = Number(v) || 0;
+        if (area && cnt > 0) cleaned[area] = Math.min(99, Math.round(cnt));
+      }
+      pat.dissection_queue = cleaned;
+
+      // Update cell in place without jumping scroll
+      const cell = root.querySelector(`[data-q-cell="${CSS.escape(pat.block_id)}"]`);
+      if (cell) {
+        cell.innerHTML = buildPatientQueueCellHtml(pat, baseAreas);
+        bindQueueCellButtons(cell, proj, allBlocks, root, baseAreas);
+      }
+
+      const queuedCnt = allBlocks.filter((b) =>
+        Object.values(b.dissection_queue || {}).some((v) => Number(v) > 0)
+      ).length;
+      const qBtn = root.querySelector("#flt-blk-que");
+      if (qBtn) qBtn.textContent = `Queued (${queuedCnt})`;
+
+      const res = await api("/api/rnaseq/blocks", {
+        method: "PUT",
+        body: { project_slug: proj.slug, block_id: pat.block_id, dissection_queue: cleaned },
+      });
+      if (res.collated_queue && state.briefing) {
+        state.briefing.dissection_queue = res.collated_queue;
+      }
+      renderChrome();
+      if (state.projectRnaBlockFilter === "queued" && !Object.keys(cleaned).length) {
+        closeDissectPopover();
+        renderCanvas();
+      }
+    };
+
+    const renderPopBody = () => {
+      const curQ = pat.dissection_queue || {};
+      const extraAreas = Object.keys(curQ).filter((a) => !baseAreas.includes(a));
+      const allAreas = [...baseAreas, ...extraAreas];
+      const cmap = pat.compartment_map || {};
+
+      pop.innerHTML = `
+        <div class="dissect-pop-hdr">
+          <strong style="font-size:12.5px" class="truncate">Dissect &mdash; ${esc(pat.block_id)}</strong>
+          <button type="button" class="mini-text-btn danger-text" id="dp-clear-all" style="padding:2px 6px">Clear</button>
+        </div>
+        ${allAreas
+          .map((area) => {
+            const cnt = Number(curQ[area] || 0);
+            const cls = compartmentColorClass(area);
+            const st = cmap[area];
+            const haveTxt = st ? `${st.in_analysis}/${st.prepared}` : "";
+            return `
+            <div class="dissect-pop-row">
+              <button type="button" class="dissect-area-toggle" data-dp-toggle="${esc(area)}" title="Toggle ${esc(area)}">
+                <span class="comp-pill ${cls}"><span class="comp-dot"></span>${esc(shortAreaLabel(area))}</span>
+                ${haveTxt ? `<span class="muted" style="font-size:11px;margin-left:auto">${esc(haveTxt)}</span>` : ""}
+              </button>
+              <div class="dissect-stepper">
+                <button type="button" class="dissect-step-btn" data-dp-delta="-1" data-dp-area="${esc(area)}">&minus;</button>
+                <span class="dissect-step-val ${cnt === 0 ? "is-zero" : ""}">${cnt}</span>
+                <button type="button" class="dissect-step-btn" data-dp-delta="1" data-dp-area="${esc(area)}">+</button>
+              </div>
+            </div>`;
+          })
+          .join("")}
+        <form id="dp-custom-form" style="display:flex;gap:5px;padding-top:4px;border-top:1px solid var(--line)">
+          <input type="text" id="dp-custom-in" class="text-in" placeholder="Custom area…" style="min-height:27px;padding:3px 8px;font-size:12px" />
+          <button type="submit" class="ghost-btn" style="min-height:27px;padding:3px 9px;font-size:12px">+1</button>
+        </form>
+      `;
+
+      pop.querySelector("#dp-clear-all")?.addEventListener("click", async () => {
+        await persistQueue({});
+        renderPopBody();
+      });
+
+      pop.querySelectorAll("[data-dp-toggle]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          const area = btn.dataset.dpToggle;
+          const next = Object.assign({}, pat.dissection_queue || {});
+          next[area] = Number(next[area] || 0) > 0 ? 0 : 1;
+          await persistQueue(next);
+          renderPopBody();
+        })
+      );
+
+      pop.querySelectorAll("[data-dp-delta]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          const area = btn.dataset.dpArea;
+          const delta = Number(btn.dataset.dpDelta);
+          const next = Object.assign({}, pat.dissection_queue || {});
+          next[area] = Math.max(0, (Number(next[area]) || 0) + delta);
+          await persistQueue(next);
+          renderPopBody();
+        })
+      );
+
+      pop.querySelector("#dp-custom-form")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const raw = (pop.querySelector("#dp-custom-in")?.value || "").trim().toUpperCase();
+        if (!raw) return;
+        const next = Object.assign({}, pat.dissection_queue || {});
+        next[raw] = (Number(next[raw]) || 0) + 1;
+        await persistQueue(next);
+        renderPopBody();
+      });
+    };
+
+    pop.dataset.blockId = pat.block_id;
+    renderPopBody();
+    pop.hidden = false;
+
+    const rect = anchorEl.getBoundingClientRect();
+    const popW = 262;
+    const popH = pop.offsetHeight || 210;
+    const left = Math.max(10, Math.min(rect.left, window.innerWidth - popW - 12));
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const top = spaceBelow >= popH + 14 ? rect.bottom + 6 : Math.max(10, rect.top - popH - 6);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function bindQueueCellButtons(scopeEl, proj, allBlocks, root, baseAreas) {
+    scopeEl.querySelectorAll("[data-q-open]").forEach((btn) =>
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const pat = allBlocks.find((b) => b.block_id === btn.dataset.qOpen);
+        if (pat) openDissectPopover(btn, proj, pat, allBlocks, root, baseAreas);
+      })
+    );
+    scopeEl.querySelectorAll("[data-q-clear]").forEach((btn) =>
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        closeDissectPopover();
+        const bid = btn.dataset.qClear;
+        const pat = allBlocks.find((b) => b.block_id === bid);
+        if (!pat) return;
+        pat.dissection_queue = {};
+        const cell = root.querySelector(`[data-q-cell="${CSS.escape(bid)}"]`);
+        if (cell) {
+          cell.innerHTML = buildPatientQueueCellHtml(pat, baseAreas);
+          bindQueueCellButtons(cell, proj, allBlocks, root, baseAreas);
+        }
+        const queuedCnt = allBlocks.filter((b) =>
+          Object.values(b.dissection_queue || {}).some((v) => Number(v) > 0)
+        ).length;
+        const qBtn = root.querySelector("#flt-blk-que");
+        if (qBtn) qBtn.textContent = `Queued (${queuedCnt})`;
+        const res = await api("/api/rnaseq/blocks", {
+          method: "PUT",
+          body: { project_slug: proj.slug, block_id: bid, dissection_queue: {} },
+        });
+        if (res.collated_queue && state.briefing) {
+          state.briefing.dissection_queue = res.collated_queue;
+        }
+        renderChrome();
+        if (state.projectRnaBlockFilter === "queued") renderCanvas();
+      })
+    );
+  }
+
   function buildProjectRnaseqTabHtml(proj) {
     const sum = state.projectRnaSummary || {
       compartment_columns: [],
@@ -1706,6 +2066,7 @@
     const cols = sum.compartment_columns?.length
       ? sum.compartment_columns
       : [...(sum.compartments || []), "BULK"];
+    const lcmAreas = projectSelectableAreas(proj, sum);
 
     if (!patients.length) {
       return `
@@ -1722,19 +2083,23 @@
       `;
     }
 
+    const hasQueue = (b) => Object.values(b.dissection_queue || {}).some((v) => Number(v) > 0);
     const completeCnt = patients.filter((b) => b.dissection_complete).length;
     const incompleteCnt = patients.length - completeCnt;
+    const queuedCnt = patients.filter(hasQueue).length;
     const q = (state.query || "").toLowerCase();
 
     const filteredPatients = patients.filter((b) => {
       if (state.projectRnaBlockFilter === "incomplete" && b.dissection_complete) return false;
       if (state.projectRnaBlockFilter === "complete" && !b.dissection_complete) return false;
+      if (state.projectRnaBlockFilter === "queued" && !hasQueue(b)) return false;
       if (q) {
         const hay = [
           b.block_id,
           b.cohort,
           String(b.block_year || ""),
           b.remark,
+          formatDissectionQueueText(b.dissection_queue, lcmAreas),
           ...(b.libraries || []).map((l) => `${l.sample_id} ${l.compartment} ${l.batch_no} ${l.pooling_date} ${l.notes}`),
         ]
           .join(" ")
@@ -1755,7 +2120,7 @@
       })
       .join("");
 
-    const totalTableCols = 4 + cols.length;
+    const totalTableCols = 5 + cols.length;
 
     const rowsHtml = filteredPatients
       .map((pat) => {
@@ -1836,6 +2201,7 @@
           </td>
           <td>${patientTypeChipHtml(pat.cohort)}</td>
           ${compCellsHtml}
+          <td class="pat-queue-td" data-q-cell="${esc(pat.block_id)}">${buildPatientQueueCellHtml(pat, lcmAreas)}</td>
           <td style="width:76px;text-align:center">
             <input
               type="checkbox"
@@ -1865,6 +2231,7 @@
             <button type="button" class="seg-btn ${state.projectRnaBlockFilter === "" ? "active" : ""}" data-blk-flt="" id="flt-blk-all">All (${patients.length})</button>
             <button type="button" class="seg-btn ${state.projectRnaBlockFilter === "incomplete" ? "active" : ""}" data-blk-flt="incomplete" id="flt-blk-inc">Incomplete (${incompleteCnt})</button>
             <button type="button" class="seg-btn ${state.projectRnaBlockFilter === "complete" ? "active" : ""}" data-blk-flt="complete" id="flt-blk-cmp">Complete (${completeCnt})</button>
+            <button type="button" class="seg-btn ${state.projectRnaBlockFilter === "queued" ? "active" : ""}" data-blk-flt="queued" id="flt-blk-que">Queued (${queuedCnt})</button>
           </div>
           <div style="display:flex;gap:8px;align-items:center">
             <button type="button" class="ghost-btn" id="btn-proj-add-rna">+ Add Library</button>
@@ -1882,6 +2249,7 @@
                       <th rowspan="2">Patient ID</th>
                       <th rowspan="2">Patient Type</th>
                       <th colspan="${cols.length}" class="comp-group-th">Compartments <span class="muted" style="font-weight:450;font-size:11px">(usable / recorded)</span></th>
+                      <th rowspan="2">Queue Dissection</th>
                       <th rowspan="2" style="text-align:center">Complete</th>
                       <th rowspan="2">Remark</th>
                     </tr>
@@ -1989,6 +2357,8 @@
         }
       });
     });
+
+    bindQueueCellButtons(root, proj, allBlocks, root, projectSelectableAreas(proj, sum));
   }
 
   /* --- 4. RNA-SEQ LIBRARY TRACKER (Overview + All/Sequenced/Unsequenced + 6-Column List) --- */
@@ -3495,8 +3865,13 @@
         if (window.innerWidth <= 840) $("#shell").classList.add("drawer-open");
         else $("#shell").classList.remove("folded");
         renderTimers();
+        return;
+      }
+      if (!e.target.closest("#dissect-pop") && !e.target.closest("[data-q-open]")) {
+        closeDissectPopover();
       }
     });
+    $("#body-scroll")?.addEventListener("scroll", closeDissectPopover, { passive: true });
 
     // Top bar primary contextual button
     $("#bar-primary-btn").addEventListener("click", async () => {
@@ -3704,7 +4079,9 @@
         e.preventDefault();
         $("#global-search").focus();
       } else if (e.key === "Escape") {
-        if ($("#modal-bg").classList.contains("show")) {
+        if ($("#dissect-pop") && !$("#dissect-pop").hidden) {
+          closeDissectPopover();
+        } else if ($("#modal-bg").classList.contains("show")) {
           closeSheet();
         } else if (inField) {
           document.activeElement.blur();

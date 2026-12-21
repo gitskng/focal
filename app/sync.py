@@ -2234,6 +2234,7 @@ def export_project_block_summary_csv(project_slug: str, cohort: str | None = Non
             "patient_id",
             "patient_type",
             "block_year",
+            "dissection_queue",
             "complete",
             *[f"{c}_usable" for c in cols],
             *[f"{c}_recorded" for c in cols],
@@ -2242,12 +2243,17 @@ def export_project_block_summary_csv(project_slug: str, cohort: str | None = Non
     )
     for pat in summary["patients"]:
         cmap = pat["compartment_map"]
+        dq = pat.get("dissection_queue") or {}
+        dq_str = ", ".join(
+            f"{cnt} {'EPI' if area == 'EPITHELIAL' else area}" for area, cnt in dq.items()
+        )
         writer.writerow(
             [
                 summary["project_slug"],
                 pat["block_id"],
                 pat["cohort"],
                 pat["block_year"] if pat["block_year"] is not None else "",
+                dq_str,
                 "complete" if pat["dissection_complete"] else "incomplete",
                 *[cmap.get(c, {}).get("in_analysis", 0) for c in cols],
                 *[cmap.get(c, {}).get("prepared", 0) for c in cols],

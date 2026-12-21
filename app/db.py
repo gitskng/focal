@@ -278,6 +278,7 @@ CREATE TABLE IF NOT EXISTS rnaseq_block_status (
     project_slug TEXT NOT NULL REFERENCES projects(slug) ON DELETE CASCADE,
     block_id TEXT NOT NULL,
     dissection_complete INTEGER NOT NULL DEFAULT 0,
+    dissection_queue_json TEXT NOT NULL DEFAULT '{}',
     remark TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     UNIQUE(project_slug, block_id)
@@ -335,6 +336,10 @@ def init_db() -> None:
         ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE projects ADD COLUMN {col_name} {col_def}")
+
+        bstat_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rnaseq_block_status)").fetchall()}
+        if "dissection_queue_json" not in bstat_cols:
+            conn.execute("ALTER TABLE rnaseq_block_status ADD COLUMN dissection_queue_json TEXT NOT NULL DEFAULT '{}'")
 
         count = conn.execute("SELECT COUNT(*) FROM experiment_templates").fetchone()[0]
         if count == 0:
@@ -1355,11 +1360,38 @@ def get_rnaseq_view(
     }
 
 
+def _clean_dissection_queue(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        area = str(k or "").strip().upper()
+        if not area:
+            continue
+        try:
+            cnt = int(v)
+        except (TypeError, ValueError):
+            continue
+        if cnt > 0:
+            out[area] = min(99, cnt)
+    return out
+
+
+def _parse_dissection_queue(raw_json: str | None) -> dict[str, int]:
+    if not raw_json:
+        return {}
+    try:
+        return _clean_dissection_queue(json.loads(raw_json))
+    except Exception:
+        return {}
+
+
 def upsert_rnaseq_block_status(
     project_slug: str,
     block_id: str,
     dissection_complete: bool | None = None,
     remark: str | None = None,
+    dissection_queue: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ps = (project_slug or "").strip()
     bid = (block_id or "").strip()
@@ -1386,16 +1418,22 @@ def upsert_rnaseq_block_status(
             if remark is not None
             else (existing["remark"] if existing else "")
         )
+        queue_json = (
+            json.dumps(_clean_dissection_queue(dissection_queue))
+            if dissection_queue is not None
+            else (existing["dissection_queue_json"] if existing and existing["dissection_queue_json"] else "{}")
+        )
         conn.execute(
             """
-            INSERT INTO rnaseq_block_status (project_slug, block_id, dissection_complete, remark, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO rnaseq_block_status (project_slug, block_id, dissection_complete, dissection_queue_json, remark, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(project_slug, block_id) DO UPDATE SET
                 dissection_complete = excluded.dissection_complete,
+                dissection_queue_json = excluded.dissection_queue_json,
                 remark = excluded.remark,
                 updated_at = excluded.updated_at
             """,
-            (ps, bid, comp_val, rem_val, ts),
+            (ps, bid, comp_val, queue_json, rem_val, ts),
         )
         row = conn.execute(
             "SELECT * FROM rnaseq_block_status WHERE project_slug = ? AND block_id = ?",
@@ -1404,7 +1442,88 @@ def upsert_rnaseq_block_status(
         assert row is not None
         d = dict(row)
         d["dissection_complete"] = bool(d["dissection_complete"])
+        d["dissection_queue"] = _parse_dissection_queue(d.pop("dissection_queue_json", "{}"))
         return d
+
+
+def list_dissection_queue() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT bs.project_slug, p.name AS project_name, p.compartments_json,
+                   bs.block_id, bs.dissection_queue_json, bs.remark
+            FROM rnaseq_block_status bs
+            JOIN projects p ON p.slug = bs.project_slug
+            WHERE p.archived = 0
+              AND bs.dissection_queue_json != ''
+              AND bs.dissection_queue_json != '{}'
+            """
+        ).fetchall()
+
+    by_proj: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        q = _parse_dissection_queue(r["dissection_queue_json"])
+        if not q:
+            continue
+        ps = r["project_slug"]
+        if ps not in by_proj:
+            try:
+                pcomps = [str(c).upper() for c in json.loads(r["compartments_json"] or "[]")]
+            except Exception:
+                pcomps = []
+            if ps == "Nasal_Polyp":
+                pcomps = ["STROMAL", "EPITHELIAL", "SEROMUCOGLAND"] + [c for c in pcomps if c not in ("STROMAL", "EPITHELIAL", "SEROMUCOGLAND", "IMMUNE")]
+            by_proj[ps] = {
+                "project_slug": ps,
+                "project_name": r["project_name"],
+                "comp_order": pcomps,
+                "items": [],
+            }
+        by_proj[ps]["items"].append(
+            {
+                "block_id": r["block_id"],
+                "queue": q,
+                "remark": r["remark"] or "",
+            }
+        )
+
+    out: list[dict[str, Any]] = []
+    for ps, pdata in sorted(by_proj.items(), key=lambda kv: kv[1]["project_name"].lower()):
+        order_idx = {c: i for i, c in enumerate(pdata["comp_order"])}
+        items_sorted = sorted(pdata["items"], key=lambda it: natural_sort_key(it["block_id"]))
+        area_totals_map: dict[str, int] = {}
+        norm_items = []
+        for it in items_sorted:
+            ordered_q = dict(
+                sorted(
+                    it["queue"].items(),
+                    key=lambda kv: (order_idx.get(kv[0], 999), kv[0]),
+                )
+            )
+            for area, cnt in ordered_q.items():
+                area_totals_map[area] = area_totals_map.get(area, 0) + cnt
+            norm_items.append(
+                {
+                    "block_id": it["block_id"],
+                    "queue": ordered_q,
+                    "remark": it["remark"],
+                }
+            )
+        area_totals = [
+            {"area": a, "count": c}
+            for a, c in sorted(area_totals_map.items(), key=lambda kv: (order_idx.get(kv[0], 999), kv[0]))
+        ]
+        out.append(
+            {
+                "project_slug": ps,
+                "project_name": pdata["project_name"],
+                "patient_count": len(norm_items),
+                "total_captures": sum(x["count"] for x in area_totals),
+                "area_totals": area_totals,
+                "items": norm_items,
+            }
+        )
+    return out
 
 
 def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> dict[str, Any]:
@@ -1419,7 +1538,7 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
             (ps,),
         ).fetchall()
         bstat_rows = conn.execute(
-            "SELECT block_id, dissection_complete, remark, updated_at FROM rnaseq_block_status WHERE project_slug = ?",
+            "SELECT block_id, dissection_complete, dissection_queue_json, remark, updated_at FROM rnaseq_block_status WHERE project_slug = ?",
             (ps,),
         ).fetchall()
 
@@ -1427,6 +1546,7 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
     block_notes: dict[str, dict[str, Any]] = {
         r["block_id"]: {
             "dissection_complete": bool(r["dissection_complete"]),
+            "dissection_queue": _parse_dissection_queue(r["dissection_queue_json"]),
             "remark": r["remark"] or "",
             "updated_at": r["updated_at"] or "",
         }
@@ -1518,7 +1638,7 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
                 x["sample_id"],
             ),
         )
-        bmeta = block_notes.get(bid, {"dissection_complete": False, "remark": "", "updated_at": ""})
+        bmeta = block_notes.get(bid, {"dissection_complete": False, "dissection_queue": {}, "remark": "", "updated_at": ""})
         is_comp = bool(bmeta["dissection_complete"])
         if is_comp:
             complete_patients += 1
@@ -1553,6 +1673,7 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
                 "cohort": "/".join(cohorts_here),
                 "block_year": years_here[0] if years_here else None,
                 "dissection_complete": is_comp,
+                "dissection_queue": bmeta["dissection_queue"],
                 "remark": bmeta["remark"],
                 "prepared": prep_n,
                 "sequenced": seq_n,
@@ -2261,4 +2382,5 @@ def get_briefing() -> dict[str, Any]:
         "rnaseq_counts": rnaseq_counts,
         "active_runs": active_runs,
         "sidebar_prefs": get_sidebar_prefs(),
+        "dissection_queue": list_dissection_queue(),
     }

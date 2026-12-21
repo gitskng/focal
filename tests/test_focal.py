@@ -635,3 +635,24 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env, monkeypatc
     assert "01_10A" in blk_csv
     assert "complete" in blk_csv
     assert "EPI usable; STROMA not required" in blk_csv
+
+    # Queue patients + areas for dissection and verify collated per-project summary in briefing & CSV
+    q1 = client.put(
+        "/api/rnaseq/blocks",
+        json={"project_slug": "Nasal_Polyp", "block_id": "BLK_10", "dissection_queue": {"STROMAL": 1}},
+    ).json()
+    assert q1["dissection_queue"] == {"STROMAL": 1}
+    q2 = client.put(
+        "/api/rnaseq/blocks",
+        json={"project_slug": "Nasal_Polyp", "block_id": "BLK_2", "dissection_queue": {"EPITHELIAL": 1, "STROMAL": 2}},
+    ).json()
+    assert q2["dissection_queue"] == {"EPITHELIAL": 1, "STROMAL": 2}
+    dq = client.get("/api/briefing").json()["dissection_queue"]
+    assert len(dq) == 1
+    assert dq[0]["project_slug"] == "Nasal_Polyp"
+    assert dq[0]["patient_count"] == 2
+    assert dq[0]["total_captures"] == 4
+    assert [it["block_id"] for it in dq[0]["items"]] == ["BLK_2", "BLK_10"]
+    assert dq[0]["area_totals"] == [{"area": "STROMAL", "count": 3}, {"area": "EPITHELIAL", "count": 1}]
+    np_csv = client.get("/api/projects/Nasal_Polyp/rnaseq-blocks.csv").text
+    assert "2 STROMAL, 1 EPI" in np_csv or "1 EPI" in np_csv

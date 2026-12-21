@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, markdown_sop, sync
 
-APP_VERSION = "0.6.8"
+APP_VERSION = "0.6.9"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -827,12 +827,15 @@ def api_get_project_rnaseq_summary(slug: str, cohort: str | None = None):
 async def api_upsert_rnaseq_block_status(request: Request):
     body = await request.json()
     try:
-        return db.upsert_rnaseq_block_status(
+        res = db.upsert_rnaseq_block_status(
             project_slug=str(body.get("project_slug") or ""),
             block_id=str(body.get("block_id") or ""),
             dissection_complete=body.get("dissection_complete") if "dissection_complete" in body else None,
             remark=body.get("remark") if "remark" in body else None,
+            dissection_queue=body.get("dissection_queue") if "dissection_queue" in body else None,
         )
+        res["collated_queue"] = db.list_dissection_queue()
+        return res
     except Exception as exc:
         raise _handle_err(exc)
 
