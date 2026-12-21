@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS projects (
     last_updated TEXT NOT NULL DEFAULT '',
     changelog_json TEXT NOT NULL DEFAULT '[]',
     reports_json TEXT NOT NULL DEFAULT '[]',
+    report_prefs_json TEXT NOT NULL DEFAULT '{}',
     inputs_json TEXT NOT NULL DEFAULT '{}',
     synced_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
@@ -323,6 +324,7 @@ def init_db() -> None:
             ("readme_full", "TEXT NOT NULL DEFAULT ''"),
             ("last_updated", "TEXT NOT NULL DEFAULT ''"),
             ("reports_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("report_prefs_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("inputs_json", "TEXT NOT NULL DEFAULT '{}'"),
         ):
             if col_name not in existing_cols:
@@ -349,7 +351,24 @@ def _row_to_project(row: sqlite3.Row, funnel_live: dict[str, int] | None = None)
     d["compartments"] = json.loads(d.pop("compartments_json") or "[]")
     overrides = json.loads(d.pop("funnel_overrides_json") or "{}")
     d["changelog"] = json.loads(d.pop("changelog_json") or "[]")
-    d["reports"] = json.loads(d.pop("reports_json", "[]") or "[]")
+    raw_reports = json.loads(d.pop("reports_json", "[]") or "[]")
+    rep_prefs = json.loads(d.pop("report_prefs_json", "{}") or "{}")
+    hidden_rels = set(rep_prefs.get("hidden") or [])
+    custom_titles = rep_prefs.get("titles") or {}
+    visible_reports: list[dict[str, Any]] = []
+    hidden_reports: list[dict[str, Any]] = []
+    for r in raw_reports:
+        rc = dict(r)
+        rel = rc.get("rel_path") or ""
+        if rel in custom_titles and str(custom_titles[rel]).strip():
+            rc["original_title"] = rc.get("title") or ""
+            rc["title"] = str(custom_titles[rel]).strip()
+        if rel in hidden_rels:
+            hidden_reports.append(rc)
+        else:
+            visible_reports.append(rc)
+    d["reports"] = visible_reports
+    d["hidden_reports"] = hidden_reports
     d["inputs"] = json.loads(d.pop("inputs_json", "{}") or "{}")
     default_live = {
         "blocks": 0,
@@ -563,6 +582,51 @@ def update_project(slug: str, fields: dict[str, Any]) -> dict[str, Any]:
 
         set_clause = ", ".join(f"{k} = ?" for k in updates)
         conn.execute(f"UPDATE projects SET {set_clause} WHERE slug = ?", (*updates.values(), slug))
+    proj = get_project(slug)
+    assert proj is not None
+    return proj
+
+
+def update_project_report_pref(
+    slug: str,
+    action: str,
+    rel_path: str = "",
+    title: str = "",
+) -> dict[str, Any]:
+    act = (action or "").strip().lower()
+    rel = (rel_path or "").strip()
+    if act not in ("rename", "remove", "restore"):
+        raise ValueError(f"Invalid report action: {action}")
+    if act in ("rename", "remove") and not rel:
+        raise ValueError("rel_path is required")
+    with connect() as conn:
+        row = conn.execute("SELECT report_prefs_json FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if not row:
+            raise KeyError(f"Unknown project: {slug}")
+        prefs = json.loads(row["report_prefs_json"] or "{}")
+        hidden = list(dict.fromkeys(prefs.get("hidden") or []))
+        titles = dict(prefs.get("titles") or {})
+
+        if act == "rename":
+            clean_t = (title or "").strip()
+            if clean_t:
+                titles[rel] = clean_t
+            else:
+                titles.pop(rel, None)
+        elif act == "remove":
+            if rel not in hidden:
+                hidden.append(rel)
+        elif act == "restore":
+            if rel in ("", "*"):
+                hidden = []
+            else:
+                hidden = [x for x in hidden if x != rel]
+
+        new_prefs = {"hidden": hidden, "titles": titles}
+        conn.execute(
+            "UPDATE projects SET report_prefs_json = ?, updated_at = ? WHERE slug = ?",
+            (json.dumps(new_prefs), now_iso(), slug),
+        )
     proj = get_project(slug)
     assert proj is not None
     return proj

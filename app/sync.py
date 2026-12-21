@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import html
 import io
 import json
@@ -70,7 +71,449 @@ SKIP_HTML_PATTERNS = re.compile(
 
 VERSIONED_HTML_RE = re.compile(r"^(.+?)_v\d+(?:_[^/]+)?\.html$", re.IGNORECASE)
 SURGICAL_BLOCK_RE = re.compile(r"^[A-Z]{1,4}\d{2}-\d{3,}$")
-EXTERNAL_ACC_RE = re.compile(r"(?<![A-Za-z0-9])(GSE\d{4,}|PRJNA\d{4,}|TCGA-[A-Z]{2,}|OMIX\d{4,})")
+LEGACY_NP_SUFFIX_RE = re.compile(r"^\d+NP$", re.IGNORECASE)
+EXTERNAL_ACC_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    r"GSE\d{4,7}|PRJNA\d{4,9}|OMIX\d{4,8}|HRA\d{5,8}|"
+    r"TCGA-(?:SARC|HNSC|CESC|STAD|ESCA|DLBC|LUAD|LUSC|SKCM|ACC|BLCA|BRCA)|"
+    r"CPTAC-HNSCC|CGCI-HTMCP-CC"
+    r")(?![A-Za-z0-9])"
+)
+
+EXTERNAL_COHORT_CATALOG: dict[str, tuple[str, str, str]] = {
+    # Allograft_Rejection
+    "GSE36059": (
+        "Sellares et al., Am J Transplant 2013 / Reeve et al., Am J Transplant 2013 (PMID 23356949)",
+        "411 kidney transplant biopsies (35 TCMR, 65 ABMR, 281 non-rejection controls, 30 mixed/other)",
+        "Microarray (Affymetrix HG-U133 Plus 2.0)",
+    ),
+    "GSE129166": (
+        "Van Loon et al., EBioMedicine 2019 (PMID 31378695)",
+        "212 kidney allograft profiles across biopsy & blood (biopsy arm: 13 borderline/TCMR, 15 ABMR, 60 non-rejection controls)",
+        "Microarray (Affymetrix HG-U133 Plus 2.0)",
+    ),
+    "GSE147089": (
+        "Callemeyn et al., J Am Soc Nephrol 2020 (PMID 32641395)",
+        "224 kidney transplant biopsies (56 ABMR-histology biopsies, 168 non-rejection controls)",
+        "Microarray (Affymetrix HG-U133 Plus 2.0)",
+    ),
+    "GSE72925": (
+        "Sigdel et al., PLoS One 2016 (PMID 27140517)",
+        "168 kidney transplant biopsies (26 acute rejection/TCMR, 73 stable controls, 69 PVAN/other)",
+        "Microarray (Affymetrix HG-U133 Plus 2.0)",
+    ),
+    "GSE131179": (
+        "Mueller et al., Kidney Int Rep 2019 (PMID 31292297)",
+        "34 kidney allograft biopsies (16 acute TCMR, 18 normal controls; merged with GSE232825 as Cornell RNA-Seq)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE232825": (
+        "Shah et al., Transplantation 2024 (PMID 38040290)",
+        "57 kidney allograft biopsies (chronic active ABMR, TCMR, and normal controls; shares 28 baseline libraries with GSE131179)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE142667": (
+        "Verma et al., JCI Insight 2020 (PMID 32102984)",
+        "57 urinary-cell pellets from kidney transplant recipients (22 acute rejection, 35 non-rejection controls)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE277334": (
+        "Madill-Thomsen & Halloran et al., Am J Transplant 2025 — INTERLIVER study (PMID 39780312)",
+        "763 liver transplant biopsies (125 rejection-archetype cases, 415 non-rejection controls, 223 steatohepatitis/injury)",
+        "Microarray (Affymetrix PrimeView)",
+    ),
+    "GSE26625": (
+        "Bohne et al., J Clin Invest 2012 (PMID 22156196)",
+        "110 liver transplant biopsies from weaning & post-transplant recipients (27 acute cellular rejection, 61 tolerant/stable controls, 22 paired follow-up)",
+        "Microarray (Illumina HumanHT-12)",
+    ),
+    "GSE26622": (
+        "Bohne et al., J Clin Invest 2012 (PMID 22156196)",
+        "24 liver transplant biopsies comparing operationally tolerant vs non-tolerant recipients",
+        "Microarray (Affymetrix HG-U133 Plus 2.0)",
+    ),
+    "GSE13440": (
+        "Asaoka et al., Liver Transpl 2009 (PMID 19938108)",
+        "22 HCV+ liver transplant biopsies (9 acute cellular rejection, 13 recurrent-HCV controls; 3,834-gene array)",
+        "Microarray",
+    ),
+    "GSE175397": (
+        "Chruscinski et al., Am J Transplant 2022 (PMID 35020854)",
+        "17 liver allograft biopsies comparing operationally tolerant vs non-tolerant recipients",
+        "Bulk RNA-Seq",
+    ),
+    "GSE243887": (
+        "Srivastava et al., Liver Transpl 2024 (PMID 38698335)",
+        "32 pre-implantation donor liver biopsies comparing accepted vs declined donor organs",
+        "Bulk RNA-Seq",
+    ),
+    "GSE22707": (
+        "Lozano et al., Am J Transplant 2011 (PMID 21827613)",
+        "72 peripheral blood PBMC samples comparing operationally tolerant liver and kidney recipients",
+        "Microarray",
+    ),
+    # Inverted_Papilloma
+    "PRJNA507589": (
+        "Bell et al., Cancer 2021",
+        "23 sinonasal specimens (4 normal sinonasal mucosa controls, 7 inverted papillomas [IP], 12 IP-associated SCCs [SCC-IP])",
+        "Bulk RNA-Seq",
+    ),
+    # Liposarcoma
+    "TCGA-SARC": (
+        "The Cancer Genome Atlas Research Network, Cell 2017 (PMID 29100075)",
+        "206 adult soft-tissue sarcomas (50 dedifferentiated liposarcomas [DDLPS] vs 156 non-liposarcoma soft-tissue sarcomas)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE159659": (
+        "Percio et al., Clin Cancer Res 2021 (PMID 33648535)",
+        "45 patient-matched retroperitoneal specimens from 15 donors (15 normal fat, 15 WDLPS, 15 DDLPS)",
+        "Microarray (Affymetrix Clariom S)",
+    ),
+    "GSE244163": (
+        "Crago & Singer et al., MSKCC 2023",
+        "183 surgical specimens across 182 clusters (28 normal fat, 71 WDLPS, 84 DDLPS)",
+        "Microarray (Affymetrix HG-U133A 2.0)",
+    ),
+    "GSE184199": (
+        "Yang et al., Front Oncol 2021 (PMID 34631521)",
+        "8 patient-matched liposarcoma specimens from 4 donors (4 WDLPS and 4 DDLPS)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE300935": (
+        "Shafer & Angeles et al., 2025 (PMID 40928975)",
+        "24 surgical patient specimens (8 normal fat, 8 WDLPS, 8 DDLPS)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE202361": (
+        "Roland & Keung et al., Nat Cancer 2024 (PMID 38351182)",
+        "64 retroperitoneal DDLPS and undifferentiated pleomorphic sarcoma biopsies on neoadjuvant checkpoint blockade",
+        "Bulk RNA-Seq",
+    ),
+    "GSE213300": (
+        "Bevill & Bernstein et al., Cancer Discov 2023",
+        "35 specimens across 21 patients (10 normal adipose tissues, 16 WDLPS, 9 DDLPS)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE221492": (
+        "Gruel et al., Nat Commun 2024",
+        "53 liposarcoma tumor transcriptomes (LPSscore v2 reference cohort)",
+        "Bulk RNA-Seq",
+    ),
+    "PRJNA1053633": (
+        "Wang X et al., Cancer Cell Int 2024",
+        "46 liposarcoma and adipocytic tumor transcriptomes (LPSscore v2 reference cohort)",
+        "Bulk RNA-Seq",
+    ),
+    "PRJNA751390": (
+        "NCBI BioProject PRJNA751390 / SRP330779",
+        "11 surgical specimens (8 WDLPS tumors and 3 normal fat controls)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE320212": (
+        "Evan et al., 2026 (PMID 41325133)",
+        "23 advanced WDLPS/DDLPS tumor biopsies under CDK4/6 + PD-1 blockade (biopsy-level pseudobulk)",
+        "Single-Cell RNA-Seq (10x Genomics)",
+    ),
+    "GSE322609": (
+        "Christofk & Kadera et al., 2026",
+        "6 paired tumor blocks from 3 patients (3 WDLPS components and 3 DDLPS components)",
+        "Single-Nucleus RNA-Seq",
+    ),
+    "GSE324208": (
+        "Ryan & Zhao et al., 2026",
+        "21 primary liposarcoma tissue blocks (14 WDLPS and 7 DDLPS)",
+        "Single-Cell Multiome (10x RNA + ATAC)",
+    ),
+    # Nasal_Polyp & Single_Cell_Studies
+    "HRA000772": (
+        "Wang W et al., Nat Immunol 2022 (PMID 35995950)",
+        "21 sinonasal biopsies / 125,728 cells (5 healthy controls, 5 CRSsNP, 5 non-eosinophilic CRSwNP, 6 eosinophilic CRSwNP)",
+        "Single-Cell RNA-Seq (10x Genomics 3' v3)",
+    ),
+    "GSE235711": (
+        "Liao B et al., 2025",
+        "18 sinonasal samples / 65,045 cells across control, CRSsNP, and CRSwNP ethmoid mucosa + 4 matched polyp–ethmoid pairs",
+        "Single-Cell RNA-Seq (10x Genomics 3' v3)",
+    ),
+    "GSE235714": (
+        "Liao B et al., 2025",
+        "40 FFPE spatial ROIs from 10 donors (6 CRSwNP patients and 4 controls; 20 PanCK+ epithelial and 20 CD45+ immune regions)",
+        "Spatial Transcriptomics (NanoString GeoMx DSP)",
+    ),
+    "GSE202100": (
+        "Kotas ME et al., JCI Insight 2022",
+        "9 nasal epithelial brushings / 116,358 cells (5 CRSwNP polyp brushings and 4 control ethmoid brushings)",
+        "Single-Cell RNA-Seq (10x Genomics 3' v3)",
+    ),
+    "GSE276503": (
+        "Xie Y et al., 2025",
+        "29 sinonasal tissue libraries / 128,287 cells (control inferior turbinate; CRSwNP inferior turbinate, middle turbinate, and polyp)",
+        "Single-Cell RNA-Seq (DNBelab C4)",
+    ),
+    "GSE267331": (
+        "Gayvert K et al., J Allergy Clin Immunol 2024 — SINUS-52 trial",
+        "155 nasal brushings from the randomized placebo-controlled dupilumab (anti-IL-4Rα) Phase 3 trial (89 baseline + 66 post-treatment)",
+        "Microarray (Affymetrix HG-U133 Plus 2.0)",
+    ),
+    "GSE210515": (
+        "Pediatric Antrochoanal Polyp Paired Study (GEO GSE210515)",
+        "12 paired surgical tissues from 6 children (6 antrochoanal polyps and 6 patient-matched uncinate process mucosa controls)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE179265": (
+        "Nakayama T et al., J Allergy Clin Immunol 2022 (PMID 34678326)",
+        "24 sinonasal tissue biopsies (17 CRSwNP nasal polyps and 7 healthy control nasal mucosae)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE143868": (
+        "Deprez M et al., Am J Respir Crit Care Med 2020 (PMID 32066251)",
+        "Healthy human airway single-cell atlas spanning nasal, ethmoid, turbinate, tracheal, and bronchial epithelium (8 core nasal epithelial classes)",
+        "Single-Cell RNA-Seq (10x Genomics)",
+    ),
+    # Sequencing_First
+    "GSE12452": (
+        "Sengupta et al., Cancer Res 2006 / Dodd et al., PLoS One 2006 (PMID 17119049)",
+        "41 laser-microdissected nasopharyngeal samples (31 NPC tumors and 10 normal nasopharyngeal epithelium controls)",
+        "Microarray (Affymetrix HG-U133 Plus 2.0)",
+    ),
+    "GSE53819": (
+        "Bao YN et al., Int J Oncol 2014 (PMID 24763226)",
+        "36 nasopharyngeal tissue biopsies (18 primary NPC tumors and 18 non-cancerous nasopharyngeal controls)",
+        "Microarray (Agilent Whole Human Genome)",
+    ),
+    "GSE40290": (
+        "Yao & Huang et al., GEO 2012",
+        "33 nasopharyngeal biopsies (25 non-keratinizing NPC tumors and 8 normal nasopharynx controls)",
+        "Microarray (CapitalBio GPL8380)",
+    ),
+    "GSE64634": (
+        "Bo H & Xiong W et al., Oncotarget 2015 (PMID 26246469)",
+        "16 laser-microdissected nasopharyngeal specimens (12 NPC tumors and 4 normal nasopharyngeal epithelium controls)",
+        "Microarray (Affymetrix HG-U133 Plus 2.0)",
+    ),
+    "GSE13597": (
+        "Bose S & Yap LF et al., Oncogene 2009 (PMID 19142888)",
+        "28 nasopharyngeal biopsies (25 EBV+ undifferentiated NPC tumors and 3 normal nasopharynx controls)",
+        "Microarray (Affymetrix HG-U133A)",
+    ),
+    "GSE61218": (
+        "Fan C & Xiong W et al., Oncotarget 2015 (PMID 32972383)",
+        "16 nasopharyngeal tissue biopsies (10 NPC primary tumors and 6 healthy normal nasopharyngeal mucosae)",
+        "Microarray (Agilent / Arraystar)",
+    ),
+    "GSE68799": (
+        "Dong & Ji et al., GEO 2015",
+        "46 nasopharyngeal biopsies (42 Chinese NPC primary tumors and 4 non-NPC control tissues)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE118719": (
+        "Lin & Pan et al., Int J Oncol 2018 (PMID 30477559)",
+        "11 nasopharyngeal mucosal biopsies (7 NPC primary tumors and 4 normal nasopharyngeal controls)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE150430": (
+        "Chen YP et al., Cell Res 2020 (PMID 32686767)",
+        "16 individuals / ~48,584 cells (15 primary NPC tumors and 1 chronic nasopharyngitis control; 11 malignant-vs-TME patient pairs)",
+        "Single-Cell RNA-Seq (10x Genomics)",
+    ),
+    "GSE150825": (
+        "Gong L & Guan XY et al., Nat Commun 2021 (PMID 33750785)",
+        "14 patients / 15 libraries (~66,627 cells: 11 primary NPC tumors vs 3 nasopharyngeal lymphoid hyperplasia reactive controls)",
+        "Single-Cell RNA-Seq (10x Genomics)",
+    ),
+    # Sinonasal_Malignancies
+    "GSE118386": (
+        "De Cecco L et al., Oral Oncol 2019 (PMID 30846184)",
+        "47 epithelial sinonasal carcinomas (21 non-keratinizing SCC, 13 SNUC, 13 SNEC)",
+        "Microarray (Illumina WG-DASL)",
+    ),
+    "GSE118995": (
+        "Classe M et al., Cell Rep 2018 (PMID 30332658)",
+        "19 olfactory neuroblastoma (esthesioneuroblastoma) tumors spanning basal and neural molecular subgroups",
+        "Bulk RNA-Seq",
+    ),
+    "GSE166612": (
+        "Zunitch MJ et al., Cell Rep Med 2023 (PMID 36841178)",
+        "6 human bulk samples (3 olfactory neuroblastomas + 3 normal olfactory mucosae) plus human ONB & mouse olfactory scRNA-Seq",
+        "Bulk RNA-Seq & Single-Cell RNA-Seq",
+    ),
+    "GSE278145": (
+        "You & Kang et al., 2025 (PMID 41498635)",
+        "14 sinonasal tissue samples (7 sinonasal squamous cell carcinomas [SNSCC] and 7 normal nasal mucosae)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE278138": (
+        "You & Kang et al., 2025 (PMID 41498635)",
+        "6 sinonasal tissue samples (3 sinonasal SCC tumors and 3 normal nasal mucosae)",
+        "DNA Methylation Array (Illumina EPIC)",
+    ),
+    "GSE277797": (
+        "You & Kang et al., 2025 (PMID 41498635)",
+        "4 donors / 8 libraries (2 sinonasal SCC tumors and 2 healthy nasal mucosa controls)",
+        "Single-Nucleus Multiome (10x RNA + ATAC)",
+    ),
+    "GSE139522": (
+        "Durante MA et al., Nat Neurosci 2020 (PMID 32066986)",
+        "33,292 single cells from adult human olfactory and respiratory nasal mucosa",
+        "Single-Cell RNA-Seq (10x Genomics)",
+    ),
+    "GSE342688": (
+        "Parikh AS / Fang & Jiang et al., Cell Rep Med 2024 / 2026",
+        "8 sinonasal and skull-base adenoid cystic carcinoma (ACC) patients (7 malignant-epithelial pseudobulks)",
+        "Single-Cell RNA-Seq (10x Genomics)",
+    ),
+    "GSE342687": (
+        "Fang & Jiang et al., 2026",
+        "6 sinonasal and skull-base adenoid cystic carcinoma (ACC) tumor specimens",
+        "Spatial Transcriptomics (10x Visium)",
+    ),
+    "OMIX004730": (
+        "Yang L et al., Nat Cancer 2024 (CNCB OMIX004730)",
+        "10 treatment-naive olfactory neuroblastoma (ONB) primary tumors",
+        "Single-Cell RNA-Seq (10x Genomics)",
+    ),
+    "GSE244117": (
+        "Finlay JB & Goldstein BJ et al., 2024",
+        "96 spatial AOI segments across 12 olfactory neuroblastoma specimens and normal olfactory epithelium",
+        "Spatial Transcriptomics (NanoString GeoMx DSP)",
+    ),
+    "GSE196228": (
+        "Jurmeister P et al., Nat Commun 2022 (PMID 36443295)",
+        "513 sinonasal and skull-base tumors across 23 diagnostic classes (97 SNUC, 90 ONB, 49 adenoCA, 46 SCC, 25 ACC, 23 melanoma, etc.)",
+        "DNA Methylation Array (Illumina 450K / EPIC)",
+    ),
+    "GSE17433": (
+        "Tripodi D et al., J Pathol 2009 (PMID 19903339)",
+        "18 sinonasal samples (9 intestinal-type adenocarcinomas [ITAC] and 9 contralateral normal sinus mucosae)",
+        "Microarray (Custom GPL8957)",
+    ),
+    "GSE52252": (
+        "Wang X & Oliveira AM et al., Nat Genet 2014 (PMID 24859338)",
+        "41 mesenchymal tumors including PAX3-MAML3 biphenotypic sinonasal sarcomas (BSNS) and comparator sarcomas",
+        "Microarray (Illumina HumanHT-12)",
+    ),
+    "GSE153002": (
+        "Ferrarotto R et al., Clin Cancer Res 2021",
+        "37 salivary gland specimens (30 salivary adenoid cystic carcinomas and 7 normal salivary gland tissues)",
+        "Microarray (Affymetrix)",
+    ),
+    "GSE210171": (
+        "Parikh AS & Puram SV et al., Cell Rep 2022 (PMID 36450256)",
+        "7 head-and-neck salivary adenoid cystic carcinoma patients (25 Smart-seq2 plates across primary, nodal, and recurrent sites)",
+        "Single-Cell RNA-Seq (SMART-seq2)",
+    ),
+    "GSE282732": (
+        "Chen & Zhao et al., 2024 (PMID 39697346)",
+        "70 salivary adenoid cystic carcinoma & control samples (25 primary ACC, 34 lung metastases, 11 normal salivary glands)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE294016": (
+        "Rieke DT & Zuljan E et al., 2025 (PMID 40506428)",
+        "75 salivary gland carcinomas (55 adenoid cystic carcinomas plus MEC, salivary duct, and basal cell carcinomas)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE102349": (
+        "Zhang L & Yao K et al., Clin Cancer Res 2017 (PMID 28851814)",
+        "113 endemic nasopharyngeal carcinoma (NPC) primary tumors",
+        "Bulk RNA-Seq",
+    ),
+    "GSE208281": (
+        "De Cecco L et al., Br J Cancer 2023 (PMID 37949350)",
+        "50 non-endemic nasopharyngeal carcinoma (NPC) primary tumors",
+        "Bulk RNA-Seq",
+    ),
+    "GSE287519": (
+        "Monti M & Vermi W et al., 2025 (PMID 41791790)",
+        "15 untreated sinonasal mucosal melanoma patient-derived tumor cell lines",
+        "Bulk RNA-Seq",
+    ),
+    "GSE293187": (
+        "Avishai & Drier et al., 2025 (PMID 41286405)",
+        "1 recurrent HPV-related multiphenotypic sinonasal carcinoma (2 CD45-depleted Smart-seq2 plate records)",
+        "Single-Cell RNA-Seq (SMART-seq2)",
+    ),
+    "GSE298563": (
+        "RPMI-2650 Sinonasal SCC Hypoxia Study (GEO GSE298563, 2025)",
+        "RPMI-2650 nasal squamous cell carcinoma cell line under normoxia vs hypoxia",
+        "Bulk RNA-Seq",
+    ),
+    "GSE336720": (
+        "Chauvin & Bourdeaut et al., 2026",
+        "68 rhabdoid tumor & SMARCB1-rescue/decitabine perturbation libraries (G401i and I2A models + patient compendia)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE344432": (
+        "Miyamoto et al., 2026",
+        "7 SMARCB1-deficient epithelioid sarcoma cell lines (14 baseline control libraries ± doxycycline SMARCB1 restoration)",
+        "Bulk RNA-Seq",
+    ),
+    # Unknown_Primary
+    "TCGA-HNSC": (
+        "The Cancer Genome Atlas Network, Nature 2015 (PMID 25631445)",
+        "520 head and neck squamous cell carcinomas (97 HPV-positive [73 adjudicated oropharyngeal], 417 HPV-negative, 6 unresolved)",
+        "Bulk RNA-Seq",
+    ),
+    "TCGA-CESC": (
+        "The Cancer Genome Atlas Research Network, Nature 2017 (PMID 28112728)",
+        "304 cervical squamous cell carcinomas and endocervical adenocarcinomas (281 HPV-positive)",
+        "Bulk RNA-Seq",
+    ),
+    "TCGA-STAD": (
+        "The Cancer Genome Atlas Research Network, Nature 2014 (PMID 25079317)",
+        "Combined with TCGA-ESCA (572 gastric and esophageal carcinomas, including EBV+ and MSI subsets) as non-HPV specificity control",
+        "Bulk RNA-Seq",
+    ),
+    "TCGA-ESCA": (
+        "The Cancer Genome Atlas Research Network, Nature 2017 (PMID 28052061)",
+        "Combined with TCGA-STAD (572 esophageal and gastric carcinomas) as non-HPV mucosal specificity control",
+        "Bulk RNA-Seq",
+    ),
+    "CPTAC-HNSCC": (
+        "Huang C et al., Cancer Cell 2021 (PMID 33417831)",
+        "110 HPV-negative head and neck squamous cell carcinoma patients (176 tumor libraries averaged per patient)",
+        "Bulk RNA-Seq",
+    ),
+    "CGCI-HTMCP-CC": (
+        "Gagliardi A et al., Nat Genet 2020 — NCI CGCI Ugandan Cervical Cohort (PMID 32747824)",
+        "118 HPV-positive Ugandan cervical carcinomas (72 HIV-positive, 46 HIV-negative; 112 survival-evaluable)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE112026": (
+        "Guo T & Califano JA et al., Clin Cancer Res 2019 — Johns Hopkins Cohort (PMID 31142503)",
+        "47 primary HPV-positive oropharyngeal squamous cell carcinomas with clinical T/N staging (plus 25 normal controls)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE74927": (
+        "Zhang Y & Sartor MA et al., Cancer Res 2016 — University of Michigan Cohort (PMID 27197188)",
+        "36 head and neck squamous cell carcinomas (18 HPV-positive and 18 HPV-negative)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE151666": (
+        "Rader JS et al., Washington University Cervical Cohort (GEO GSE151666, 2020)",
+        "68 primary cervical carcinomas with FIGO staging (58 HPV-positive and 10 HPV-undetected)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE171898": (
+        "WashU & Vanderbilt Dual-Center Oropharyngeal Cohort (GEO GSE171898, 2021)",
+        "311 oropharyngeal squamous cell carcinomas across two centers (262 HPV-positive and 49 HPV-negative)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE183454": (
+        "UT Southwestern Vulvar Squamous Carcinoma Cohort (GEO GSE183454, 2021)",
+        "23 primary vulvar squamous cell carcinomas (12 HPV-positive and 11 HPV-negative by ISH/PCR)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE253560": (
+        "Argentine Anal SIL & Squamous Carcinoma Cohort (GEO GSE253560, 2024)",
+        "70 anal lesions (31 low-grade SIL, 16 high-grade SIL, and 23 invasive anal squamous cell carcinomas)",
+        "Bulk RNA-Seq",
+    ),
+    "GSE233236": (
+        "Yang Y et al., Pan-Cancer B-Cell Single-Cell Atlas (GEO GSE233236, 2024)",
+        "13 tumor and lymphoid B-cell libraries used for single-cell B-cell state reference mapping",
+        "Single-Cell RNA-Seq (10x Genomics)",
+    ),
+}
 
 STATUS_ALIASES = {
     "ok": "sequenced",
@@ -464,6 +907,49 @@ def _summarize_metadata_csv(path: Path, rel_posix: str) -> dict[str, Any] | None
     }
 
 
+def _enrich_external_cohorts(
+    project_dir: Path,
+    ext_accessions: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    # Auto-parse any local GEO SOFT or series_matrix headers in this project for uncataloged cohorts
+    local_meta: dict[str, dict[str, str]] = {}
+    geo_soft_dir = project_dir / "3_reanalysis" / "input" / "geo_soft"
+    if geo_soft_dir.is_dir():
+        for gf in geo_soft_dir.glob("*_geo.txt"):
+            acc = gf.name.split("_")[0]
+            try:
+                head = gf.read_text(encoding="utf-8", errors="replace")[:16384]
+                title = next(iter(re.findall(r"^!Series_title = (.*)", head, re.M)), "")
+                pmid = next(iter(re.findall(r"^!Series_pubmed_id = (.*)", head, re.M)), "")
+                stype = next(iter(re.findall(r"^!Series_type = (.*)", head, re.M)), "")
+                nsamp = len(re.findall(r"^!Series_sample_id = ", head, re.M))
+                tech = "Microarray" if "array" in stype.lower() else ("RNA-Seq" if "sequencing" in stype.lower() else stype)
+                local_meta[acc] = {
+                    "paper": f"{title} (PMID {pmid})" if pmid else (title or f"NCBI GEO {acc}"),
+                    "composition": f"{nsamp} samples" if nsamp else "",
+                    "technique": tech or "Transcriptomics",
+                }
+            except OSError:
+                pass
+
+    for acc, item in ext_accessions.items():
+        if acc in EXTERNAL_COHORT_CATALOG:
+            paper, comp, tech = EXTERNAL_COHORT_CATALOG[acc]
+            item["paper"] = paper
+            item["composition"] = comp
+            item["technique"] = tech
+        elif acc in local_meta:
+            lm = local_meta[acc]
+            item["paper"] = lm["paper"]
+            item["composition"] = lm["composition"] or (f"{item['samples']} samples" if item.get("samples") else "Public reference cohort")
+            item["technique"] = lm["technique"]
+        else:
+            item["paper"] = f"Public reference dataset ({acc})"
+            item["composition"] = f"{item['samples']} samples" if item.get("samples") else "See repository series record"
+            item["technique"] = "Single-Cell" if "sc" in str(item.get("source", "")).lower() else "RNA-Seq / Microarray"
+    return sorted(ext_accessions.values(), key=lambda x: x["accession"])
+
+
 def analyze_project_inputs(project_dir: Path, readme_raw: str = "") -> dict[str, Any]:
     all_files = _safe_walk_files(project_dir, max_depth=5)
     tables: list[dict[str, Any]] = []
@@ -519,7 +1005,7 @@ def analyze_project_inputs(project_dir: Path, readme_raw: str = "") -> dict[str,
     return {
         "tables": tables[:12],
         "docs": docs[:4],
-        "external_cohorts": sorted(ext_accessions.values(), key=lambda x: x["accession"]),
+        "external_cohorts": _enrich_external_cohorts(project_dir, ext_accessions),
     }
 
 
@@ -636,6 +1122,7 @@ def sync_workspace_projects() -> list[dict[str, Any]]:
                         ts,
                     ),
                 )
+    reconcile_np_clinical_blocks()
     return list_projects(include_archived=True)
 
 
@@ -1123,6 +1610,132 @@ def _discover_rnaseq_enrichment() -> tuple[dict[str, int], dict[int, int], dict[
     return reads_by_sid, reads_by_stt, ana_sids, ana_stts
 
 
+def _load_np_clinical_groups(projects_dir: Path) -> dict[str, str]:
+    if not projects_dir.is_dir():
+        return {}
+    clin_dir = projects_dir / "Nasal_Polyp" / "2_bioinformatics" / "input" / "clinical"
+    if not clin_dir.is_dir():
+        return {}
+    target = clin_dir / "Deidentified_NP_Clinical Info.xlsx"
+    if not target.is_file():
+        return {}
+    _assert_not_restricted(target)
+    try:
+        rows = parse_xlsx_bytes(target.read_bytes())
+    except Exception:
+        return {}
+    out: dict[str, str] = {}
+    for r in rows:
+        sid = (r.get("sample_id") or r.get("block_id") or "").strip()
+        grp = (r.get("group") or "").strip().upper()
+        if sid and grp:
+            out[sid] = grp
+    return out
+
+
+def reconcile_np_clinical_blocks() -> dict[str, int]:
+    projects_dir = get_paths()["projects_dir"]
+    clin_groups = _load_np_clinical_groups(projects_dir)
+    _, _, ana_sids, ana_stts = _discover_rnaseq_enrichment()
+    ts = now_iso()
+
+    removed_legacy = 0
+    reattributed_ip = 0
+    reattributed_sn = 0
+    removed_other = 0
+    tagged_np_ap = 0
+
+    with connect() as conn:
+        existing_slugs = {r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()}
+        if "Nasal_Polyp" not in existing_slugs:
+            return {"removed_legacy": 0, "reattributed_ip": 0, "removed_other": 0, "tagged_np_ap": 0}
+
+        np_rows = conn.execute(
+            "SELECT id, sample_id, stt, block_id, cohort, compartment FROM rnaseq_libraries WHERE project_slug = 'Nasal_Polyp'"
+        ).fetchall()
+
+        for r in np_rows:
+            lid = r["id"]
+            bid = (r["block_id"] or "").strip()
+            comp = (r["compartment"] or "").strip().upper()
+            sid = r["sample_id"]
+            stt = r["stt"]
+
+            # 1. Remove old-cohort *NP suffix blocks (e.g. 224NP)
+            if LEGACY_NP_SUFFIX_RE.match(bid):
+                conn.execute("DELETE FROM rnaseq_libraries WHERE id = ?", (lid,))
+                removed_legacy += 1
+                continue
+
+            if not clin_groups:
+                continue
+
+            grp = clin_groups.get(bid, "")
+            if grp in ("NP", "AP"):
+                if r["cohort"] != grp:
+                    conn.execute(
+                        "UPDATE rnaseq_libraries SET cohort = ?, updated_at = ? WHERE id = ?",
+                        (grp, ts, lid),
+                    )
+                tagged_np_ap += 1
+            elif (grp in ("IP", "SCC-IP") or comp in ("PAPILLOMA", "HYPERPLASTIC")) and "Inverted_Papilloma" in existing_slugs:
+                in_ip_ana = (
+                    1
+                    if (sid in ana_sids.get("Inverted_Papilloma", set()) or (stt is not None and stt in ana_stts.get("Inverted_Papilloma", set())))
+                    else 0
+                )
+                conn.execute(
+                    "UPDATE rnaseq_libraries SET project_slug = 'Inverted_Papilloma', cohort = ?, in_analysis = ?, updated_at = ? WHERE id = ?",
+                    (grp or "IP", in_ip_ana, ts, lid),
+                )
+                reattributed_ip += 1
+            elif grp in ("MALIGNANT", "SCC-DN", "SCC_DN") and "Sinonasal_Malignancies" in existing_slugs:
+                in_sn_ana = (
+                    1
+                    if (sid in ana_sids.get("Sinonasal_Malignancies", set()) or (stt is not None and stt in ana_stts.get("Sinonasal_Malignancies", set())))
+                    else 0
+                )
+                conn.execute(
+                    "UPDATE rnaseq_libraries SET project_slug = 'Sinonasal_Malignancies', cohort = '', in_analysis = ?, updated_at = ? WHERE id = ?",
+                    (in_sn_ana, ts, lid),
+                )
+                reattributed_sn += 1
+            else:
+                conn.execute("DELETE FROM rnaseq_libraries WHERE id = ?", (lid,))
+                removed_other += 1
+
+        # Clean orphaned per-block checklist entries in Nasal_Polyp
+        conn.execute(
+            """
+            DELETE FROM rnaseq_block_status
+            WHERE project_slug = 'Nasal_Polyp'
+              AND block_id NOT IN (SELECT DISTINCT block_id FROM rnaseq_libraries WHERE project_slug = 'Nasal_Polyp')
+            """
+        )
+
+        # Refresh observed LCM compartments for Nasal_Polyp & Inverted_Papilloma
+        for pslug in ("Nasal_Polyp", "Inverted_Papilloma", "Sinonasal_Malignancies"):
+            if pslug not in existing_slugs:
+                continue
+            crows = conn.execute(
+                "SELECT compartment, COUNT(*) AS c FROM rnaseq_libraries WHERE project_slug = ? AND lib_type = 'LCM' AND compartment != '' AND compartment != 'BULK' GROUP BY compartment ORDER BY c DESC, compartment ASC",
+                (pslug,),
+            ).fetchall()
+            if crows:
+                conn.execute(
+                    "UPDATE projects SET compartments_json = ?, updated_at = ? WHERE slug = ?",
+                    (json.dumps([cr["compartment"] for cr in crows]), ts, pslug),
+                )
+
+    return {
+        "removed_legacy": removed_legacy,
+        "reattributed_ip": reattributed_ip,
+        "reattributed_sn": reattributed_sn,
+        "removed_other": removed_other,
+        "tagged_np_ap": tagged_np_ap,
+    }
+
+
 def _pick_col(row: dict[str, Any], *names: str) -> str:
     lower_map = {k.lower().strip(): v for k, v in row.items() if k}
     for n in names:
@@ -1366,6 +1979,8 @@ def import_rnaseq_data(
                     "UPDATE projects SET compartments_json = ?, updated_at = ? WHERE slug = ?",
                     (json.dumps(ordered_comps), ts, pslug),
                 )
+
+    reconcile_np_clinical_blocks()
 
     return {
         "libraries_upserted": upserted,

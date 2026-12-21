@@ -1348,17 +1348,19 @@
     }
     const f = p.funnel;
     const reports = p.reports || [];
-    const inputs = p.inputs || { tables: [], docs: [], external_cohorts: [] };
+    const hiddenReports = p.hidden_reports || [];
+    const inputs = p.inputs || { external_cohorts: [] };
+    const ext = inputs.external_cohorts || [];
     const cl = p.changelog || [];
-    const tab = state.projectTab || "overview";
+    const tab = state.projectTab === "inputs" ? "external" : (state.projectTab || "overview");
     const ts = p.last_updated || (p.synced_at ? p.synced_at.slice(0, 10) : "");
 
     const tabs = [
       ["overview", "Overview", ""],
-      ["inputs", "Cohort & Inputs", inputs.tables?.length || inputs.external_cohorts?.length ? `${(inputs.tables || []).length}` : ""],
+      ["lcm", "RNA-Seq (Internal)", f.libraries_total ? `${f.libraries_total.toLocaleString()}` : ""],
+      ["external", "External Cohort", ext.length ? `${ext.length}` : ""],
       ["reports", "Reports", reports.length ? `${reports.length}` : ""],
-      ["lcm", "RNA-Seq", f.libraries_total ? `${f.libraries_total.toLocaleString()}` : ""],
-      ["changelog", "Changelog", cl.length ? `${cl.length}` : ""],
+      ["changelog", "Log", cl.length ? `${cl.length}` : ""],
     ];
 
     let tabBody = "";
@@ -1387,7 +1389,7 @@
                   ${f.libraries_hold ? `&nbsp;<span class="chip rna-st-hold">${f.libraries_hold.toLocaleString()} Hold</span>` : ""}
                   ${f.libraries_analyzed ? `&nbsp;<span class="muted">· ${f.libraries_analyzed.toLocaleString()} in analysis</span>` : ""}
                 </div>
-                <button type="button" class="ghost-btn" id="pd-jump-rnaseq" style="min-height:30px;padding:4px 11px">Open RNA-Seq &rarr;</button>
+                <button type="button" class="ghost-btn" id="pd-jump-rnaseq" style="min-height:30px;padding:4px 11px">Open RNA-Seq (Internal) &rarr;</button>
               </div>`
             : ""
         }
@@ -1426,85 +1428,35 @@
           <div style="margin-top:12px">${renderMarkdownLite(p.readme_full || p.readme_summary)}</div>
         </div>
       `;
-    } else if (tab === "inputs") {
-      const tbls = inputs.tables || [];
-      const ext = inputs.external_cohorts || [];
-      const docs = inputs.docs || [];
-      tabBody = `
-        <div>
-          <div class="section-hdr">
-            <h2>Primary &amp; In-House Metadata Tables</h2>
-            <span class="section-cnt">${tbls.length}</span>
-          </div>
-          ${
-            !tbls.length
-              ? `<p style="margin-top:10px">No primary metadata CSV/TSV tables found outside public/results directories.</p>`
-              : `<div style="display:flex;flex-direction:column;gap:12px;margin-top:12px">
-                  ${tbls
-                    .map(
-                      (tb) => `
-                    <div class="input-card">
-                      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap">
-                        <div>
-                          <strong style="font-size:14.5px">${esc(tb.name)}</strong>
-                          <span class="muted" style="margin-left:8px"><code>${esc(tb.rel_path)}</code></span>
-                        </div>
-                        <span class="muted">${tb.rows} rows${tb.unique_cases ? ` · <strong>${tb.unique_cases}</strong> unique ${esc(tb.case_unit || "cases")}` : ""}${tb.updated_at ? ` · ${esc(tb.updated_at)}` : ""}</span>
-                      </div>
-                      ${
-                        tb.breakdowns?.length
-                          ? `<div style="display:flex;flex-direction:column;gap:6px">
-                              ${tb.breakdowns
-                                .map(
-                                  (bd) => `
-                                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12.5px">
-                                  <span class="muted" style="min-width:90px">${esc(bd.column)}:</span>
-                                  ${bd.counts.map((c) => `<span class="chip">${esc(c.label)}: <strong>${c.count}</strong></span>`).join("")}
-                                </div>`
-                                )
-                                .join("")}
-                            </div>`
-                          : `<div class="muted">Columns: ${(tb.columns || []).map((c) => `<code>${esc(c)}</code>`).join(" ")}</div>`
-                      }
-                    </div>`
-                    )
-                    .join("")}
-                </div>`
-          }
-        </div>
-
-        ${
-          ext.length
-            ? `<div>
-                <div class="section-hdr">
-                  <h2>External &amp; Public Reference Cohorts</h2>
-                  <span class="section-cnt">${ext.length}</span>
-                </div>
-                <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px">
-                  ${ext
-                    .map(
-                      (e) =>
-                        `<span class="chip blue" style="padding:5px 10px;font-size:12.5px">${esc(e.accession)}${e.samples ? ` · ${e.samples} samples` : ""}</span>`
-                    )
-                    .join("")}
-                </div>
-              </div>`
-            : ""
-        }
-
-        ${docs
-          .map(
-            (d) => `
-          <details style="border-top:1px solid var(--line);padding-top:10px">
-            <summary style="cursor:pointer;font-weight:550;font-size:13.5px">${esc(d.rel_path)}</summary>
-            <div style="margin-top:10px">${renderMarkdownLite(d.content)}</div>
-          </details>`
-          )
-          .join("")}
-      `;
+    } else if (tab === "external") {
+      tabBody = !ext.length
+        ? `<div class="empty"><strong>No external cohorts linked</strong>No external GEO, TCGA, BioProject, or single-cell reference cohorts were detected for ${esc(p.name)}.</div>`
+        : `<div>
+            <div class="section-hdr">
+              <h2>External &amp; Public Reference Cohorts</h2>
+              <span class="section-cnt">${ext.length}</span>
+            </div>
+            <p class="muted" style="margin-top:4px;font-size:12.5px">Click any cohort to view its source publication, size &amp; composition, and assay technique.</p>
+            <div style="display:flex;flex-wrap:wrap;gap:9px;margin-top:14px">
+              ${ext
+                .map(
+                  (e, i) =>
+                    `<button type="button" class="chip blue" data-ext-idx="${i}" style="padding:7px 12px;font-size:13px;cursor:pointer;border:1px solid var(--ring)">${esc(e.accession)}${e.samples ? ` · ${e.samples} samples` : ""}</button>`
+                )
+                .join("")}
+            </div>
+          </div>`;
     } else if (tab === "reports") {
       if (!reports.length) {
-        tabBody = `<div class="empty"><strong>No reports discovered</strong>Run "Sync Workspace" after generating HTML or PDF reports in this project.</div>`;
+        tabBody = `<div class="empty">
+          <strong>No reports shown</strong>
+          ${
+            hiddenReports.length
+              ? `<p style="margin:6px 0 12px">${hiddenReports.length} report${hiddenReports.length > 1 ? "s are" : " is"} hidden from this list (files remain intact on disk).</p>
+                 <button type="button" class="ghost-btn" id="pd-rep-hidden">Hidden (${hiddenReports.length})</button>`
+              : `Run "Sync Workspace" after generating HTML or PDF reports in this project.`
+          }
+        </div>`;
       } else {
         const idx = Math.min(state.selectedReportIdx, reports.length - 1);
         const cur = reports[idx];
@@ -1512,7 +1464,7 @@
         const fileUrl = `/api/projects/${encodeURIComponent(p.slug)}/files/${encodedRel}`;
         tabBody = `
           <div class="toolbar-row">
-            <select class="text-in" id="pd-report-sel" style="flex:1;max-width:560px;font-weight:550">
+            <select class="text-in" id="pd-report-sel" style="flex:1;max-width:520px;font-weight:550">
               ${reports
                 .map(
                   (r, i) =>
@@ -1520,8 +1472,11 @@
                 )
                 .join("")}
             </select>
-            <span class="muted"><code>${esc(cur.rel_path)}</code>${cur.updated_at ? ` · ${esc(cur.updated_at)}` : ""}</span>
+            <button type="button" class="ghost-btn" id="pd-rep-rename" title="Rename report in Focal">Rename</button>
+            <button type="button" class="ghost-btn danger-text" id="pd-rep-remove" title="Hide report from Focal list (keeps file on disk)">Remove</button>
+            ${hiddenReports.length ? `<button type="button" class="ghost-btn" id="pd-rep-hidden" title="Restore hidden reports">Hidden (${hiddenReports.length})</button>` : ""}
             <div class="spacer"></div>
+            <span class="muted" style="font-size:12px"><code>${esc(cur.rel_path)}</code></span>
             <a class="ghost-btn" href="${fileUrl}" target="_blank" rel="noopener" style="text-decoration:none">Open Full Tab ↗</a>
           </div>
           ${
@@ -1612,19 +1567,148 @@
           true
         )
       );
-    } else if (tab === "reports" && reports.length) {
-      const sel = canvas.querySelector("#pd-report-sel");
-      sel?.addEventListener("change", () => {
-        state.selectedReportIdx = Number(sel.value);
-        renderCanvas();
-      });
-      const cur = reports[Math.min(state.selectedReportIdx, reports.length - 1)];
-      if (cur.kind === "markdown") {
-        const encodedRel = cur.rel_path.split("/").map(encodeURIComponent).join("/");
-        api(`/api/projects/${encodeURIComponent(p.slug)}/files/${encodedRel}`).then((txt) => {
-          const box = canvas.querySelector("#pd-md-report");
-          if (box) box.innerHTML = renderMarkdownLite(txt);
+    } else if (tab === "external") {
+      canvas.querySelectorAll("[data-ext-idx]").forEach((btn) =>
+        btn.addEventListener("click", () => {
+          const cohort = ext[Number(btn.dataset.extIdx)];
+          if (!cohort) return;
+          openSheet(
+            cohort.accession,
+            `<div class="list-rows">
+              <div class="list-row" style="align-items:flex-start">
+                <div class="row-main">
+                  <div class="row-sub">Paper</div>
+                  <div class="row-title" style="white-space:normal;line-height:1.45">${esc(cohort.paper || "Public reference dataset")}</div>
+                </div>
+              </div>
+              <div class="list-row" style="align-items:flex-start">
+                <div class="row-main">
+                  <div class="row-sub">Cohort Size &amp; Composition</div>
+                  <div class="row-title" style="white-space:normal;line-height:1.45">${esc(cohort.composition || (cohort.samples ? `${cohort.samples} samples` : "Not specified"))}</div>
+                </div>
+              </div>
+              <div class="list-row" style="align-items:flex-start">
+                <div class="row-main">
+                  <div class="row-sub">Technique</div>
+                  <div class="row-title" style="white-space:normal">${esc(cohort.technique || "Transcriptomics")}</div>
+                </div>
+              </div>
+            </div>
+            <div class="modal-btns">
+              <button type="button" class="primary-btn" id="ext-close">Close</button>
+            </div>`,
+            (root) => {
+              root.querySelector("#ext-close").addEventListener("click", closeSheet);
+            }
+          );
+        })
+      );
+    } else if (tab === "reports") {
+      const openHiddenSheet = () => {
+        openSheet(
+          `Hidden Reports (${hiddenReports.length})`,
+          `<p class="muted" style="font-size:12.5px">These reports are hidden from Focal's dropdown only; the files remain untouched on your server.</p>
+           <div class="list-rows">
+             ${hiddenReports
+               .map(
+                 (hr) => `
+               <div class="list-row">
+                 <div class="row-main">
+                   <div class="row-title">${esc(hr.title)}</div>
+                   <div class="row-sub"><code>${esc(hr.rel_path)}</code></div>
+                 </div>
+                 <button type="button" class="ghost-btn" data-restore-rep="${esc(hr.rel_path)}">Restore</button>
+               </div>`
+               )
+               .join("")}
+           </div>`,
+          (root) => {
+            root.querySelectorAll("[data-restore-rep]").forEach((btn) =>
+              btn.addEventListener("click", async () => {
+                await api(`/api/projects/${encodeURIComponent(p.slug)}/reports`, {
+                  method: "PATCH",
+                  body: { action: "restore", rel_path: btn.dataset.restoreRep },
+                });
+                closeSheet();
+                toast("Report restored");
+                await loadAll();
+              })
+            );
+          }
+        );
+      };
+      canvas.querySelector("#pd-rep-hidden")?.addEventListener("click", openHiddenSheet);
+
+      if (reports.length) {
+        const sel = canvas.querySelector("#pd-report-sel");
+        sel?.addEventListener("change", () => {
+          state.selectedReportIdx = Number(sel.value);
+          renderCanvas();
         });
+        const cur = reports[Math.min(state.selectedReportIdx, reports.length - 1)];
+
+        canvas.querySelector("#pd-rep-rename")?.addEventListener("click", () => {
+          openSheet(
+            "Rename Report",
+            `<form id="f-rep-ren" class="modal-body">
+              <label class="field">Display Title
+                <input type="text" id="rr-title" value="${esc(cur.title)}" required autofocus />
+              </label>
+              <div class="muted" style="font-size:12px">File on server (unchanged): <code>${esc(cur.rel_path)}</code></div>
+              <div class="modal-btns">
+                ${cur.original_title ? `<button type="button" class="ghost-btn" id="rr-reset" style="margin-right:auto">Reset Original</button>` : ""}
+                <button type="button" class="ghost-btn" id="rr-cancel">Cancel</button>
+                <button type="submit" class="primary-btn">Save</button>
+              </div>
+            </form>`,
+            (root) => {
+              root.querySelector("#rr-cancel").addEventListener("click", closeSheet);
+              root.querySelector("#rr-reset")?.addEventListener("click", async () => {
+                await api(`/api/projects/${encodeURIComponent(p.slug)}/reports`, {
+                  method: "PATCH",
+                  body: { action: "rename", rel_path: cur.rel_path, title: "" },
+                });
+                closeSheet();
+                toast("Restored original report title");
+                await loadAll();
+              });
+              root.querySelector("#f-rep-ren").addEventListener("submit", async (e) => {
+                e.preventDefault();
+                await api(`/api/projects/${encodeURIComponent(p.slug)}/reports`, {
+                  method: "PATCH",
+                  body: { action: "rename", rel_path: cur.rel_path, title: root.querySelector("#rr-title").value },
+                });
+                closeSheet();
+                toast("Report renamed");
+                await loadAll();
+              });
+            }
+          );
+        });
+
+        canvas.querySelector("#pd-rep-remove")?.addEventListener("click", () => {
+          openConfirmSheet(
+            "Remove report from list?",
+            `"${cur.title}" will be removed from Focal's Reports list. Your file on disk (${cur.rel_path}) is not deleted and can be restored anytime.`,
+            async () => {
+              await api(`/api/projects/${encodeURIComponent(p.slug)}/reports`, {
+                method: "PATCH",
+                body: { action: "remove", rel_path: cur.rel_path },
+              });
+              state.selectedReportIdx = Math.max(0, state.selectedReportIdx - 1);
+              toast("Report removed from list");
+              await loadAll();
+            }
+          );
+        });
+
+        if (cur.kind === "markdown") {
+          const encodedRel = cur.rel_path.split("/").map(encodeURIComponent).join("/");
+          api(`/api/projects/${encodeURIComponent(p.slug)}/files/${encodedRel}`).then((txt) => {
+            const box = canvas.querySelector("#pd-md-report");
+            if (box) box.innerHTML = renderMarkdownLite(txt);
+          });
+        }
       }
     } else if (tab === "lcm") {
       bindProjectRnaseqTabControls(canvas, p);

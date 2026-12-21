@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, markdown_sop, sync
 
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.6.0"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -549,6 +549,20 @@ async def api_update_project(slug: str, request: Request):
     body = await request.json()
     try:
         return db.update_project(slug, body)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.patch("/api/projects/{slug}/reports")
+async def api_update_project_reports(slug: str, request: Request):
+    body = await request.json()
+    try:
+        return db.update_project_report_pref(
+            slug=slug,
+            action=str(body.get("action") or ""),
+            rel_path=str(body.get("rel_path") or ""),
+            title=str(body.get("title") or ""),
+        )
     except Exception as exc:
         raise _handle_err(exc)
 

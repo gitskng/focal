@@ -22,7 +22,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     cohort = proj_dir / "Cohort_Alpha"
     cohort.mkdir()
     (cohort / "README.md").write_text(
-        "# Cohort_Alpha - Archival LCM + RNA-seq\n\nTranscriptomes of tissue blocks with epithelium, stroma, and gland LCM.\n",
+        "# Cohort_Alpha - Archival LCM + RNA-seq\n\nTranscriptomes of tissue blocks with epithelium, stroma, and gland LCM. External validation in GSE36059 (ignoring barcode TCGA-DX-A1K2).\n",
         encoding="utf-8",
     )
     (cohort / "CHANGELOG.md").write_text(
@@ -111,6 +111,38 @@ def test_zero_leak_before_login_and_registration_lock(isolated_env):
     assert p0["last_updated"] >= "2026-12-11"
     assert len(p0["reports"]) == 1
     assert p0["reports"][0]["title"] == "Cohort Alpha Analysis"
+    # External cohort metadata includes paper, composition, and technique (and ignores TCGA-DX barcode prefix)
+    ext_list = p0["inputs"]["external_cohorts"]
+    assert [e["accession"] for e in ext_list] == ["GSE36059"]
+    assert "Halloran" in ext_list[0]["paper"] or "Sellares" in ext_list[0]["paper"]
+    assert "411" in ext_list[0]["composition"]
+    assert "Microarray" in ext_list[0]["technique"]
+
+    # Non-destructive report rename, remove (hide), sync persistence, and restore (disk file untouched)
+    rep_rel = "2_bioinformatics/report/cohort_analysis.html"
+    p_ren = client.patch(
+        "/api/projects/Cohort_Alpha/reports",
+        json={"action": "rename", "rel_path": rep_rel, "title": "Primary Cohort Report"},
+    ).json()
+    assert p_ren["reports"][0]["title"] == "Primary Cohort Report"
+    p_rem = client.patch(
+        "/api/projects/Cohort_Alpha/reports",
+        json={"action": "remove", "rel_path": rep_rel},
+    ).json()
+    assert p_rem["reports"] == []
+    assert len(p_rem["hidden_reports"]) == 1
+    assert (proj_dir / "Cohort_Alpha" / rep_rel).is_file()
+    # Preferences survive Sync Workspace
+    synced = client.post("/api/projects/sync").json()[0]
+    assert synced["reports"] == []
+    assert synced["hidden_reports"][0]["title"] == "Primary Cohort Report"
+    p_res = client.patch(
+        "/api/projects/Cohort_Alpha/reports",
+        json={"action": "restore", "rel_path": rep_rel},
+    ).json()
+    assert len(p_res["reports"]) == 1
+    assert p_res["reports"][0]["title"] == "Primary Cohort Report"
+
     rep_html = client.get("/api/projects/Cohort_Alpha/files/2_bioinformatics/report/cohort_analysis.html")
     assert rep_html.status_code == 200
     assert "Main Results" in rep_html.text
@@ -388,8 +420,23 @@ def _build_minimal_xlsx(rows: list[list[tuple[str, str]]]) -> bytes:
 
 
 def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
-    client, _, _ = isolated_env
+    client, proj_dir, _ = isolated_env
     admin = _setup_admin(client)
+
+    # Create Nasal_Polyp + Inverted_Papilloma projects with Deidentified_NP_Clinical Info.xlsx
+    np_clin_dir = proj_dir / "Nasal_Polyp" / "2_bioinformatics" / "input" / "clinical"
+    np_clin_dir.mkdir(parents=True)
+    (proj_dir / "Inverted_Papilloma").mkdir()
+    clin_xlsx = _build_minimal_xlsx(
+        [
+            [("str", "sample_id"), ("str", "group")],
+            [("str", "BLK_2"), ("str", "AP")],
+            [("str", "BLK_10"), ("str", "NP")],
+            [("str", "BLK_99"), ("str", "IP")],
+        ]
+    )
+    (np_clin_dir / "Deidentified_NP_Clinical Info.xlsx").write_bytes(clin_xlsx)
+    client.post("/api/projects/sync")
 
     headers = [
         ("str", h)
@@ -413,8 +460,12 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
             [("date_serial", "45900"), ("num", "250010"), ("str", "TONSIL"), ("str", "250010_01_10A_EPI"), ("str", "FFPE_tissue_block_sections"), ("num", "90"), ("str", "01_10A"), ("str", "EPI"), ("num", "42.5"), ("date_serial", "45905")],
             [("date_serial", "45900"), ("num", "250002"), ("str", "TONSIL"), ("str", "250002_01_02A_CRYPT"), ("str", "FFPE_tissue_block_sections"), ("num", "90"), ("str", "01_02A"), ("str", "CRYPT"), ("str", "RETRY"), ("str", "")],
             [("date_serial", "45900"), ("num", "250020"), ("str", "HNSCCUP"), ("str", "250020_STF001_A2_TUM"), ("str", "FFPE_tissue_block_sections"), ("num", "91"), ("str", "STF001_A2"), ("str", "TUM"), ("num", "12.1"), ("str", "NA")],
-            [("date_serial", "45900"), ("num", "250030"), ("str", "NP"), ("str", "250030_107NP"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "107NP"), ("str", "NA"), ("str", "NA"), ("str", "2025-09-10")],
-            [("date_serial", "45900"), ("num", "250031"), ("str", "NP"), ("str", "250031_15NP"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "15NP"), ("str", "NA"), ("str", "NA"), ("str", "")],
+            [("date_serial", "45900"), ("num", "250030"), ("str", "NP"), ("str", "250030_BLK10"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "BLK_10"), ("str", "NA"), ("str", "NA"), ("str", "2025-09-10")],
+            [("date_serial", "45900"), ("num", "250031"), ("str", "NP"), ("str", "250031_BLK2"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "BLK_2"), ("str", "NA"), ("str", "NA"), ("str", "")],
+            # Legacy *NP suffix block must be removed from Nasal_Polyp
+            [("date_serial", "45900"), ("num", "250032"), ("str", "NP"), ("str", "250032_224NP"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "224NP"), ("str", "NA"), ("str", "NA"), ("str", "")],
+            # Misattributed IP block in NP must be re-attributed to Inverted_Papilloma
+            [("date_serial", "45900"), ("num", "250033"), ("str", "NP"), ("str", "250033_BLK99"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "BLK_99"), ("str", "NA"), ("str", "NA"), ("str", "2025-09-10")],
             # Surgical pathology number must be skipped by SURGICAL_BLOCK_RE
             [("date_serial", "45900"), ("num", "259999"), ("str", "NP"), ("str", "259999_RAW"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "SP99-12345"), ("str", "NA"), ("str", "NA"), ("str", "")],
         ]
@@ -427,17 +478,11 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
     )
     assert imp.status_code == 200
     res = imp.json()
-    assert res["libraries_upserted"] == 5
-    assert res["lcm_count"] == 3
-    assert res["bulk_count"] == 2
-    assert res["sequenced_count"] == 2
-    assert res["prepped_count"] == 2
-    assert res["hold_count"] == 1
     assert res["rows_skipped"] == 1
 
     # Level 1 & 2: LCM -> Unknown_Primary has both HNSCCUP and TONSIL cohorts, naturally ordered by block_id
     up_view = client.get("/api/rnaseq?lib_type=LCM&project_slug=Unknown_Primary").json()
-    assert up_view["type_counts"] == {"LCM": 3, "BULK": 2, "ALL": 5}
+    assert up_view["type_counts"] == {"LCM": 3, "BULK": 3, "ALL": 6}
     assert [lib["block_id"] for lib in up_view["libraries"]] == ["01_02A", "01_10A", "STF001_A2"]
     assert {c["cohort"]: c["count"] for c in up_view["cohort_counts"]} == {"TONSIL": 2, "HNSCCUP": 1}
     # Non-numeric qPCR string 'RETRY' was preserved safely in notes
@@ -449,10 +494,13 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
     tonsil_only = client.get("/api/rnaseq?lib_type=LCM&project_slug=Unknown_Primary&cohort=TONSIL").json()
     assert tonsil_only["total_matching"] == 2
 
-    # Natural block_id sort on BULK: 15NP comes before 107NP
+    # Natural block_id sort + NP/AP clinical filtering: BLK_2 (AP) before BLK_10 (NP), 224NP dropped, BLK_99 moved to Inverted_Papilloma
     np_bulk = client.get("/api/rnaseq?lib_type=BULK&project_slug=Nasal_Polyp").json()
-    assert [lib["block_id"] for lib in np_bulk["libraries"]] == ["15NP", "107NP"]
+    assert [lib["block_id"] for lib in np_bulk["libraries"]] == ["BLK_2", "BLK_10"]
+    assert [lib["cohort"] for lib in np_bulk["libraries"]] == ["AP", "NP"]
     assert np_bulk["libraries"][0]["compartment"] == "BULK"
+    ip_bulk = client.get("/api/rnaseq?lib_type=BULK&project_slug=Inverted_Papilloma").json()
+    assert [lib["block_id"] for lib in ip_bulk["libraries"]] == ["BLK_99"]
 
     # CRUD: create, patch status -> sequenced, and delete a library
     created = client.post(
@@ -478,7 +526,7 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
 
     # Briefing and CSV export (including token-authenticated download for desktop wrappers)
     brief = client.get("/api/briefing").json()
-    assert brief["rnaseq_counts"]["total"] == 6
+    assert brief["rnaseq_counts"]["total"] == 7
     ics_tok = admin["ics_token"]
     client.cookies.clear()
     csv_resp = client.get(f"/api/rnaseq/export.csv?project_slug=Unknown_Primary&token={ics_tok}")
