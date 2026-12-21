@@ -1710,6 +1710,20 @@ def _load_np_clinical_groups(projects_dir: Path) -> dict[str, str]:
                     out[sid] = grp
         except Exception:
             pass
+    # Per-user manual clinical group overrides stored in gitignored user_kv
+    try:
+        with connect() as conn:
+            orow = conn.execute("SELECT value FROM user_kv WHERE key = 'clinical_group_overrides'").fetchone()
+            if orow and orow["value"]:
+                overrides = json.loads(orow["value"])
+                if isinstance(overrides, dict):
+                    for sid, grp in overrides.items():
+                        s_clean = str(sid).strip()
+                        g_clean = str(grp).strip().upper()
+                        if s_clean and g_clean:
+                            out[s_clean] = g_clean
+    except Exception:
+        pass
     return out
 
 
