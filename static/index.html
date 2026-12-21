@@ -11,7 +11,7 @@
   <link rel="manifest" href="/static/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/static/styles.css?v=0.6.3" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.6.4" />
 </head>
 <body>
   <!-- Hidden SVG icon sprite (Peek-style crisp 1.7px stroke icons + soft duotone art) -->
@@ -97,9 +97,6 @@
       <symbol id="i-clock" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="8.5" />
         <path d="M12 7.5v5l3.2 2" />
-      </symbol>
-      <symbol id="i-star" viewBox="0 0 24 24">
-        <path d="M12 3.6l2.6 5.3 5.9.85-4.25 4.15 1 5.85L12 17l-5.25 2.75 1-5.85L3.5 9.75l5.9-.85z" />
       </symbol>
 
       <!-- Soft duotone card artwork matching Peek's workspace cards -->
@@ -195,34 +192,40 @@
       <div class="side-widgets">
         <div class="side-widget">
           <div class="side-widget-hdr">
+            <span class="nav-label" style="margin:0">Timer</span>
+            <span id="side-timer-state" class="side-timer-state"></span>
+          </div>
+          <div class="side-timer-card" id="side-timer-card">
+            <div class="side-timer-clock" id="side-timer-clock">15:00</div>
+            <form id="side-timer-form" class="side-timer-controls">
+              <label class="side-min-box" title="Type minutes and press Enter or Start">
+                <input
+                  type="number"
+                  id="side-timer-min"
+                  min="0.1"
+                  max="999"
+                  step="any"
+                  value="15"
+                  aria-label="Minutes"
+                />
+                <span>min</span>
+              </label>
+              <button type="submit" class="side-tbtn primary" id="side-timer-toggle">Start</button>
+              <button type="button" class="side-tbtn" id="side-timer-reset">Reset</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="side-widget side-widget-grow">
+          <div class="side-widget-hdr">
             <span class="nav-label" style="margin:0">Lab Memo</span>
             <span id="memo-status" class="side-memo-status"></span>
           </div>
           <textarea
             id="side-memo"
             class="side-memo"
-            rows="4"
-            placeholder="Reagents low, box #, pool notes…"
+            placeholder="Reagents low, freezer box #, pool notes…"
           ></textarea>
-        </div>
-
-        <div class="side-widget">
-          <div class="side-widget-hdr">
-            <span class="nav-label" style="margin:0">Pinned SOPs</span>
-          </div>
-          <div id="side-pinned-sops" class="side-pin-list"></div>
-        </div>
-
-        <div class="side-widget">
-          <div class="side-widget-hdr">
-            <span class="nav-label" style="margin:0">Quick Timers</span>
-          </div>
-          <div class="side-timer-row">
-            <button type="button" class="side-timer-pill" data-qtimer="300">+5m</button>
-            <button type="button" class="side-timer-pill" data-qtimer="900">+15m</button>
-            <button type="button" class="side-timer-pill" data-qtimer="1800">+30m</button>
-            <button type="button" class="side-timer-pill" data-qtimer="3600">+1h</button>
-          </div>
         </div>
       </div>
 
@@ -311,6 +314,6 @@
   </div>
 
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=0.6.3"></script>
+  <script src="/static/app.js?v=0.6.4"></script>
 </body>
 </html>

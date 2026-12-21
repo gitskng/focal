@@ -124,8 +124,15 @@
     rnaShowAll: false,
     sidebarPrefs: {
       scratchpad: "",
-      pinned_protocols: [],
-      pins_customized: false,
+    },
+    sideTimer: {
+      label: "",
+      remaining: 900,
+      total: 900,
+      running: false,
+      paused: false,
+      done: false,
+      last: Date.now(),
     },
     rnaseq: {
       libraries: [],
@@ -289,110 +296,88 @@
     } catch (_) {}
   }
 
-  function fmtClock(sec) {
-    const s = Math.max(0, Math.round(sec));
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
+  function fmtMmSs(sec) {
+    const s = Math.max(0, Math.ceil(sec));
+    const m = Math.floor(s / 60);
     const r = s % 60;
-    return h > 0
-      ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`
-      : `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
   }
 
   function startTimer(label, seconds) {
-    state.timers.push({
-      id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      label,
-      remaining: seconds,
-      total: seconds,
+    const dur = Math.max(1, Math.round(Number(seconds) || 60));
+    state.sideTimer = {
+      label: label || `${Math.round((dur / 60) * 10) / 10}m`,
+      remaining: dur,
+      total: dur,
+      running: true,
       paused: false,
       done: false,
       last: Date.now(),
-    });
+    };
+    const minIn = $("#side-timer-min");
+    if (minIn && document.activeElement !== minIn) {
+      minIn.value = String(Math.round((dur / 60) * 100) / 100);
+    }
     renderTimers();
-    toast(`Timer started: ${label}`);
+    toast(`Timer started: ${fmtMmSs(dur)}`);
   }
 
   function renderTimers() {
-    const strip = $("#timer-strip");
-    if (!state.timers.length) {
-      strip.hidden = true;
-      strip.innerHTML = "";
-      return;
+    const st = state.sideTimer;
+    const card = $("#side-timer-card");
+    const clock = $("#side-timer-clock");
+    const badge = $("#side-timer-state");
+    const toggleBtn = $("#side-timer-toggle");
+    if (clock) clock.textContent = fmtMmSs(st.remaining);
+    if (card) {
+      card.classList.toggle("is-running", Boolean(st.running && !st.paused && !st.done));
+      card.classList.toggle("is-done", Boolean(st.done));
     }
-    strip.hidden = false;
-    strip.innerHTML = state.timers
-      .map(
-        (t) => `
-      <button type="button" class="timer-pill ${t.done ? "done" : ""}" data-tid="${esc(t.id)}" title="Click to control timer">
-        <svg class="icon" style="width:14px;height:14px"><use href="#i-clock" /></svg>
-        <span>${t.done ? "Done!" : fmtClock(t.remaining)}</span>
-      </button>`
-      )
-      .join("");
+    if (badge) {
+      badge.textContent = st.done ? "Done!" : st.running ? (st.paused ? "Paused" : "Running") : "";
+      badge.classList.toggle("is-done", Boolean(st.done));
+    }
+    if (toggleBtn) {
+      const showPause = st.running && !st.paused && !st.done;
+      toggleBtn.textContent = st.done ? "Restart" : showPause ? "Pause" : st.paused ? "Resume" : "Start";
+      toggleBtn.classList.toggle("primary", !showPause);
+    }
+
+    // Keep compact top-bar pill only when sidebar is hidden/folded and timer is active
+    const strip = $("#timer-strip");
+    if (strip) {
+      const showTop = (st.running || st.done) && ($("#shell")?.classList.contains("folded") || window.innerWidth <= 840);
+      strip.hidden = !showTop;
+      strip.innerHTML = showTop
+        ? `<button type="button" class="timer-pill ${st.done ? "done" : ""}" id="top-side-timer-pill" title="Open sidebar timer">
+            <svg class="icon" style="width:14px;height:14px"><use href="#i-clock" /></svg>
+            <span>${st.done ? "Done!" : fmtMmSs(st.remaining)}</span>
+          </button>`
+        : "";
+    }
   }
 
   setInterval(() => {
-    if (!state.timers.length) return;
-    const now = Date.now();
-    let dirty = false;
-    for (const t of state.timers) {
-      if (t.paused || t.done) {
-        t.last = now;
-        continue;
-      }
-      const dt = (now - t.last) / 1000;
-      if (dt >= 0.95) {
-        t.remaining = Math.max(0, t.remaining - dt);
-        t.last = now;
-        dirty = true;
-        if (t.remaining <= 0 && !t.done) {
-          t.done = true;
-          playChime();
-          toast(`Timer done: ${t.label}`);
-        }
-      }
+    const st = state.sideTimer;
+    if (!st.running || st.paused || st.done) {
+      st.last = Date.now();
+      return;
     }
-    if (dirty) renderTimers();
-  }, 500);
-
-  function openTimerSheet(timer) {
-    openSheet(timer.label, `
-      <div style="text-align:center;padding:10px 0">
-        <div style="font-size:40px;font-weight:650;font-variant-numeric:tabular-nums;color:var(--accent)">${fmtClock(timer.remaining)}</div>
-        <p>${timer.done ? "Completed" : timer.paused ? "Paused" : "Running"}</p>
-      </div>
-      <div class="modal-btns" style="justify-content:center">
-        <button type="button" class="ghost-btn" id="tm-toggle">${timer.done ? "Restart" : timer.paused ? "Resume" : "Pause"}</button>
-        <button type="button" class="ghost-btn" id="tm-plus">+1 min</button>
-        <button type="button" class="ghost-btn danger-text" id="tm-stop">Dismiss</button>
-      </div>
-    `, (root) => {
-      root.querySelector("#tm-toggle").addEventListener("click", () => {
-        if (timer.done) {
-          timer.remaining = timer.total;
-          timer.done = false;
-          timer.paused = false;
-        } else {
-          timer.paused = !timer.paused;
-        }
-        timer.last = Date.now();
-        closeSheet();
-        renderTimers();
-      });
-      root.querySelector("#tm-plus").addEventListener("click", () => {
-        timer.remaining += 60;
-        timer.done = false;
-        closeSheet();
-        renderTimers();
-      });
-      root.querySelector("#tm-stop").addEventListener("click", () => {
-        state.timers = state.timers.filter((x) => x.id !== timer.id);
-        closeSheet();
-        renderTimers();
-      });
-    });
-  }
+    const now = Date.now();
+    const dt = (now - st.last) / 1000;
+    if (dt >= 0.25) {
+      st.remaining = Math.max(0, st.remaining - dt);
+      st.last = now;
+      if (st.remaining <= 0 && !st.done) {
+        st.remaining = 0;
+        st.done = true;
+        st.running = false;
+        playChime();
+        toast(`Timer done${st.label ? `: ${st.label}` : ""}`);
+      }
+      renderTimers();
+    }
+  }, 250);
 
   /* --- Data Loading --- */
   function activeProjects() {
@@ -512,28 +497,6 @@
     });
   }
 
-  function effectivePinnedSlugs() {
-    const sp = state.sidebarPrefs || {};
-    if (sp.pins_customized) {
-      const valid = new Set(state.protocols.map((p) => p.slug));
-      return (sp.pinned_protocols || []).filter((s) => valid.has(s));
-    }
-    return state.protocols.slice(0, 3).map((p) => p.slug);
-  }
-
-  async function togglePinnedProtocol(slug) {
-    const cur = new Set(effectivePinnedSlugs());
-    if (cur.has(slug)) cur.delete(slug);
-    else cur.add(slug);
-    const updated = await api("/api/sidebar-prefs", {
-      method: "PUT",
-      body: { pinned_protocols: Array.from(cur) },
-    });
-    state.sidebarPrefs = updated;
-    renderChrome();
-    if (state.view === "protocols" && !state.subProtocol) renderCanvas();
-  }
-
   function renderChrome() {
     const b = state.briefing;
     if (!b) return;
@@ -565,26 +528,7 @@
     if (memoEl && document.activeElement !== memoEl) {
       memoEl.value = state.sidebarPrefs?.scratchpad || "";
     }
-
-    // Sidebar Pinned SOPs
-    const pinWrap = $("#side-pinned-sops");
-    if (pinWrap) {
-      const pinnedSlugs = effectivePinnedSlugs();
-      const pinnedItems = pinnedSlugs
-        .map((s) => state.protocols.find((p) => p.slug === s))
-        .filter(Boolean);
-      pinWrap.innerHTML = pinnedItems.length
-        ? pinnedItems
-            .map(
-              (p) => `
-            <button type="button" class="side-pin-btn" data-open-pin-sop="${esc(p.slug)}" title="${esc(p.title)}">
-              <svg class="icon"><use href="#i-book" /></svg>
-              <span class="truncate">${esc(p.title)}</span>
-            </button>`
-            )
-            .join("")
-        : `<div class="muted" style="font-size:11.5px;padding:2px 9px">Click ★ in Protocols to pin SOPs</div>`;
-    }
+    renderTimers();
 
     // Top bar breadcrumb & primary contextual button
     const crumb = $("#bar-crumb");
@@ -2324,7 +2268,6 @@
     const list = state.protocols.filter(
       (p) => !q || `${p.title} ${p.category} ${(p.tags || []).join(" ")}`.toLowerCase().includes(q)
     );
-    const pinnedSet = new Set(effectivePinnedSlugs());
 
     canvas.innerHTML = `
       <div class="page-hdr">
@@ -2339,33 +2282,24 @@
           ? `<div class="empty"><strong>No matching protocols</strong>Create a Markdown SOP with the button in the top bar.</div>`
           : `<div class="list-rows">
               ${list
-                .map((p) => {
-                  const isPinned = pinnedSet.has(p.slug);
-                  return `
+                .map(
+                  (p) => `
                 <div class="list-row" style="cursor:pointer" data-open-sop="${esc(p.slug)}">
                   <svg class="icon" style="width:22px;height:22px;color:var(--accent)"><use href="#i-book" /></svg>
                   <div class="row-main">
                     <div class="row-title">${esc(p.title)}</div>
                     <div class="row-sub">${esc(p.category)}  ·  v${esc(p.version)}  ·  ${p.step_count} steps${p.calculator_count ? `  ·  ${p.calculator_count} master mix` : ""}</div>
                   </div>
-                  <div class="row-actions" style="${isPinned ? "opacity:1" : ""}">
-                    <button type="button" class="mini-btn pin-star-btn ${isPinned ? "is-pinned" : ""}" data-pin-sop="${esc(p.slug)}" title="${isPinned ? "Unpin from sidebar" : "Pin to sidebar"}"><svg class="icon"><use href="#i-star" /></svg></button>
+                  <div class="row-actions">
                     <button type="button" class="mini-btn" data-del-sop="${esc(p.slug)}" title="Remove protocol"><svg class="icon"><use href="#i-trash" /></svg></button>
                   </div>
                   <svg class="icon" style="color:var(--mute)"><use href="#i-chevron" /></svg>
-                </div>`;
-                })
+                </div>`
+                )
                 .join("")}
             </div>`
       }
     `;
-
-    canvas.querySelectorAll("[data-pin-sop]").forEach((btn) =>
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        togglePinnedProtocol(btn.dataset.pinSop);
-      })
-    );
 
     canvas.querySelectorAll("[data-del-sop]").forEach((btn) =>
       btn.addEventListener("click", (e) => {
@@ -3546,6 +3480,7 @@
     $("#btn-toggle-sidebar").addEventListener("click", () => {
       if (window.innerWidth <= 840) $("#shell").classList.toggle("drawer-open");
       else $("#shell").classList.toggle("folded");
+      renderTimers();
     });
     $("#shade").addEventListener("click", () => $("#shell").classList.remove("drawer-open"));
 
@@ -3556,30 +3491,11 @@
         navigate(navBtn.dataset.nav);
         return;
       }
-      const projBtn = e.target.closest("[data-open-proj]");
-      if (projBtn) {
-        navigate("projects", { subProject: projBtn.dataset.openProj });
-        return;
-      }
-      const pinSopBtn = e.target.closest("[data-open-pin-sop]");
-      if (pinSopBtn) {
-        $("#shell").classList.remove("drawer-open");
-        loadProtocolDetail(pinSopBtn.dataset.openPinSop, true);
-        return;
-      }
-      const qTimerBtn = e.target.closest("[data-qtimer]");
-      if (qTimerBtn) {
-        const sec = Number(qTimerBtn.dataset.qtimer || 0);
-        if (sec > 0) {
-          const lbl = sec >= 3600 ? `${sec / 3600}h timer` : `${Math.round(sec / 60)}m timer`;
-          startTimer(lbl, sec);
-        }
-        return;
-      }
-      const tmBtn = e.target.closest("[data-tid]");
-      if (tmBtn && tmBtn.classList.contains("timer-pill")) {
-        const t = state.timers.find((x) => x.id === tmBtn.dataset.tid);
-        if (t) openTimerSheet(t);
+      const topTimerPill = e.target.closest("#top-side-timer-pill");
+      if (topTimerPill) {
+        if (window.innerWidth <= 840) $("#shell").classList.add("drawer-open");
+        else $("#shell").classList.remove("folded");
+        renderTimers();
       }
     });
 
@@ -3642,6 +3558,68 @@
     $("#btn-ics-open").addEventListener("click", openIcsSheet);
     $("#btn-account-open").addEventListener("click", openAccountSheet);
     $("#btn-update-open").addEventListener("click", openUpdateSheet);
+
+    // Sidebar MM:SS Timer controls (typed minutes + Start/Pause/Resume + Reset)
+    const minIn = $("#side-timer-min");
+    const parseTypedSeconds = () => {
+      const v = parseFloat(minIn?.value || "0");
+      return isFinite(v) && v > 0 ? Math.max(1, Math.round(v * 60)) : 60;
+    };
+    minIn?.addEventListener("input", () => {
+      const st = state.sideTimer;
+      if (!st.running || st.paused || st.done) {
+        const sec = parseTypedSeconds();
+        st.total = sec;
+        st.remaining = sec;
+        st.running = false;
+        st.paused = false;
+        st.done = false;
+        renderTimers();
+      }
+    });
+    $("#side-timer-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const st = state.sideTimer;
+      const typedSec = parseTypedSeconds();
+      // If user pressed Enter directly inside the minutes input while running, apply the newly typed duration
+      if (document.activeElement === minIn && (!st.running || typedSec !== st.total)) {
+        st.total = typedSec;
+        st.remaining = typedSec;
+        st.running = true;
+        st.paused = false;
+        st.done = false;
+        st.last = Date.now();
+        minIn.blur();
+        renderTimers();
+        return;
+      }
+      if (st.done || !st.running) {
+        const dur = st.done ? typedSec : (st.remaining > 0 ? st.remaining : typedSec);
+        st.total = typedSec;
+        st.remaining = dur;
+        st.running = true;
+        st.paused = false;
+        st.done = false;
+        st.last = Date.now();
+      } else {
+        st.paused = !st.paused;
+        st.last = Date.now();
+      }
+      renderTimers();
+    });
+    $("#side-timer-reset")?.addEventListener("click", () => {
+      const sec = parseTypedSeconds();
+      state.sideTimer = {
+        label: "",
+        remaining: sec,
+        total: sec,
+        running: false,
+        paused: false,
+        done: false,
+        last: Date.now(),
+      };
+      renderTimers();
+    });
 
     // Synced Sidebar Lab Memo auto-save
     let memoDeb = null;
