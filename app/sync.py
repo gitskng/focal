@@ -1644,14 +1644,15 @@ def reconcile_np_clinical_blocks() -> dict[str, int]:
     reattributed_sn = 0
     removed_other = 0
     tagged_np_ap = 0
+    tagged_cpb = 0
 
     with connect() as conn:
         existing_slugs = {r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()}
         if "Nasal_Polyp" not in existing_slugs:
-            return {"removed_legacy": 0, "reattributed_ip": 0, "removed_other": 0, "tagged_np_ap": 0}
+            return {"removed_legacy": 0, "reattributed_ip": 0, "removed_other": 0, "tagged_np_ap": 0, "tagged_cpb": 0}
 
         np_rows = conn.execute(
-            "SELECT id, sample_id, stt, block_id, cohort, compartment FROM rnaseq_libraries WHERE project_slug = 'Nasal_Polyp'"
+            "SELECT id, sample_id, stt, block_id, cohort, lib_type, compartment FROM rnaseq_libraries WHERE project_slug = 'Nasal_Polyp'"
         ).fetchall()
 
         for r in np_rows:
@@ -1665,6 +1666,16 @@ def reconcile_np_clinical_blocks() -> dict[str, int]:
             if LEGACY_NP_SUFFIX_RE.match(bid):
                 conn.execute("DELETE FROM rnaseq_libraries WHERE id = ?", (lid,))
                 removed_legacy += 1
+                continue
+
+            # 2. Retain CPB* prospective cohort blocks under Nasal_Polyp
+            if bid.upper().startswith("CPB"):
+                if r["cohort"] != "Prospective":
+                    conn.execute(
+                        "UPDATE rnaseq_libraries SET cohort = 'Prospective', updated_at = ? WHERE id = ?",
+                        (ts, lid),
+                    )
+                tagged_cpb += 1
                 continue
 
             if not clin_groups:
@@ -1704,6 +1715,16 @@ def reconcile_np_clinical_blocks() -> dict[str, int]:
                 conn.execute("DELETE FROM rnaseq_libraries WHERE id = ?", (lid,))
                 removed_other += 1
 
+        # Normalize Nasal_Polyp stromal compartment label (IMMUNE -> STROMAL)
+        conn.execute(
+            """
+            UPDATE rnaseq_libraries
+            SET compartment = 'STROMAL', updated_at = ?
+            WHERE project_slug = 'Nasal_Polyp' AND lib_type = 'LCM' AND UPPER(compartment) = 'IMMUNE'
+            """,
+            (ts,),
+        )
+
         # Clean orphaned per-block checklist entries in Nasal_Polyp
         conn.execute(
             """
@@ -1722,9 +1743,13 @@ def reconcile_np_clinical_blocks() -> dict[str, int]:
                 (pslug,),
             ).fetchall()
             if crows:
+                obs = [cr["compartment"] for cr in crows]
+                if pslug == "Nasal_Polyp":
+                    pref = ["STROMAL", "EPITHELIAL", "SEROMUCOGLAND"]
+                    obs = [c for c in pref if c in obs] + [c for c in obs if c not in pref]
                 conn.execute(
                     "UPDATE projects SET compartments_json = ?, updated_at = ? WHERE slug = ?",
-                    (json.dumps([cr["compartment"] for cr in crows]), ts, pslug),
+                    (json.dumps(obs), ts, pslug),
                 )
 
     return {
@@ -1733,6 +1758,7 @@ def reconcile_np_clinical_blocks() -> dict[str, int]:
         "reattributed_sn": reattributed_sn,
         "removed_other": removed_other,
         "tagged_np_ap": tagged_np_ap,
+        "tagged_cpb": tagged_cpb,
     }
 
 
@@ -2074,41 +2100,33 @@ def export_rnaseq_csv(
 
 def export_project_block_summary_csv(project_slug: str, cohort: str | None = None) -> str:
     summary = get_project_rnaseq_summary(project_slug=project_slug, cohort=cohort)
-    comps = summary["compartments"]
+    cols = summary["compartment_columns"]
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
         [
             "project_slug",
-            "block_id",
-            "cohort",
+            "patient_id",
+            "patient_type",
             "block_year",
-            "dissection_complete",
-            "prepared",
-            "sequenced",
-            "unsequenced",
-            "in_analysis",
-            *[f"{c}_in_analysis" for c in comps],
-            *[f"{c}_prepared" for c in comps],
+            "complete",
+            *[f"{c}_usable" for c in cols],
+            *[f"{c}_recorded" for c in cols],
             "remark",
         ]
     )
-    for blk in summary["lcm_blocks"]:
-        cmap = {c["compartment"]: c for c in blk["compartments"]}
+    for pat in summary["patients"]:
+        cmap = pat["compartment_map"]
         writer.writerow(
             [
                 summary["project_slug"],
-                blk["block_id"],
-                blk["cohort"],
-                blk["block_year"] if blk["block_year"] is not None else "",
-                "complete" if blk["dissection_complete"] else "incomplete",
-                blk["prepared"],
-                blk["sequenced"],
-                blk["unsequenced"],
-                blk["in_analysis"],
-                *[cmap.get(c, {}).get("in_analysis", 0) for c in comps],
-                *[cmap.get(c, {}).get("prepared", 0) for c in comps],
-                blk["remark"],
+                pat["block_id"],
+                pat["cohort"],
+                pat["block_year"] if pat["block_year"] is not None else "",
+                "complete" if pat["dissection_complete"] else "incomplete",
+                *[cmap.get(c, {}).get("in_analysis", 0) for c in cols],
+                *[cmap.get(c, {}).get("prepared", 0) for c in cols],
+                pat["remark"],
             ]
         )
     return buf.getvalue()

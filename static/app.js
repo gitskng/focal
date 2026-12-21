@@ -26,6 +26,7 @@
     IMMUNE: "comp-immune",
     GC: "comp-gc",
     STROMA: "comp-stroma",
+    STROMAL: "comp-stroma",
     TME: "comp-stroma",
     NME: "comp-nme",
     SEROMUCOGLAND: "comp-gland",
@@ -425,31 +426,7 @@
     const sumQs = new URLSearchParams();
     if (state.projectRnaCohort) sumQs.set("cohort", state.projectRnaCohort);
     const summaryUrl = `/api/projects/${encodeURIComponent(slug)}/rnaseq-summary${sumQs.toString() ? `?${sumQs.toString()}` : ""}`;
-
-    const buildQs = (ltype) => {
-      const qs = new URLSearchParams({ scope_project: slug, project_slug: slug, lib_type: ltype });
-      if (state.projectRnaCohort) qs.set("cohort", state.projectRnaCohort);
-      if (state.projectRnaStatus) qs.set("status_filter", state.projectRnaStatus);
-      if (state.projectRnaComp) qs.set("compartment", state.projectRnaComp);
-      if (state.view === "projects" && state.projectTab === "lcm" && state.query) qs.set("search", state.query);
-      return qs;
-    };
-
-    const [summary, initData] = await Promise.all([
-      api(summaryUrl),
-      api(`/api/rnaseq?${buildQs(state.projectRnaType).toString()}`),
-    ]);
-
-    let data = initData;
-    if (!state.projectRnaTypeLocked && data.type_counts[state.projectRnaType] === 0) {
-      const alt = state.projectRnaType === "LCM" ? "BULK" : "LCM";
-      if ((data.type_counts[alt] || 0) > 0) {
-        state.projectRnaType = alt;
-        data = await api(`/api/rnaseq?${buildQs(alt).toString()}`);
-      }
-    }
-    state.projectRnaSummary = summary;
-    state.projectRnaseq = data;
+    state.projectRnaSummary = await api(summaryUrl);
   }
 
   async function loadRnaseq(autoPickProject = false) {
@@ -1355,9 +1332,16 @@
     const tab = state.projectTab === "inputs" ? "external" : (state.projectTab || "overview");
     const ts = p.last_updated || (p.synced_at ? p.synced_at.slice(0, 10) : "");
 
+    const patientCount =
+      (state.projectRnaSummary && state.projectRnaSummary.project_slug === p.slug
+        ? (state.projectRnaSummary.patients || []).length
+        : 0) ||
+      (p.funnel_live && p.funnel_live.blocks) ||
+      0;
+
     const tabs = [
       ["overview", "Overview", ""],
-      ["lcm", "RNA-Seq (Internal)", f.libraries_total ? `${f.libraries_total.toLocaleString()}` : ""],
+      ["lcm", "Patient", patientCount ? `${patientCount.toLocaleString()}` : ""],
       ["external", "External Cohort", ext.length ? `${ext.length}` : ""],
       ["reports", "Reports", reports.length ? `${reports.length}` : ""],
       ["changelog", "Log", cl.length ? `${cl.length}` : ""],
@@ -1389,7 +1373,7 @@
                   ${f.libraries_hold ? `&nbsp;<span class="chip rna-st-hold">${f.libraries_hold.toLocaleString()} Hold</span>` : ""}
                   ${f.libraries_analyzed ? `&nbsp;<span class="muted">· ${f.libraries_analyzed.toLocaleString()} in analysis</span>` : ""}
                 </div>
-                <button type="button" class="ghost-btn" id="pd-jump-rnaseq" style="min-height:30px;padding:4px 11px">Open RNA-Seq (Internal) &rarr;</button>
+                <button type="button" class="ghost-btn" id="pd-jump-rnaseq" style="min-height:30px;padding:4px 11px">Open Patient &rarr;</button>
               </div>`
             : ""
         }
@@ -1715,528 +1699,222 @@
     }
   }
 
+  function patientTypeChipHtml(pt) {
+    if (!pt) return `<span class="muted">—</span>`;
+    const up = pt.toUpperCase();
+    const cls = up === "NP" ? "blue" : up === "AP" ? "amber" : up === "PROSPECTIVE" ? "purple" : "";
+    return `<span class="chip ${cls}">${esc(pt)}</span>`;
+  }
+
   function buildProjectRnaseqTabHtml(proj) {
     const sum = state.projectRnaSummary || {
-      cohort_counts: [],
-      overview: {
-        total: { blocks: 0, prepared: 0, sequenced: 0, unsequenced: 0, pending_pool: 0, hold: 0, in_analysis: 0 },
-        lcm: { blocks: 0, complete_blocks: 0, incomplete_blocks: 0, prepared: 0, sequenced: 0, unsequenced: 0, pending_pool: 0, hold: 0, in_analysis: 0 },
-        bulk: { blocks: 0, prepared: 0, sequenced: 0, unsequenced: 0, pending_pool: 0, hold: 0, in_analysis: 0 },
-      },
-      compartments: [],
-      lcm_blocks: [],
-      bulk_libraries: [],
+      compartment_columns: [],
+      patients: [],
     };
-    const ov = sum.overview;
-    const lcmOv = ov.lcm;
-    const bulkOv = ov.bulk;
-    const totOv = ov.total;
-    const cohortCounts = sum.cohort_counts || [];
-    const activeCohort = state.projectRnaCohort;
-    const activeType = state.projectRnaType;
-    const lcmView = state.projectRnaLcmView || "blocks";
+    const patients = sum.patients || sum.lcm_blocks || [];
+    const cols = sum.compartment_columns?.length
+      ? sum.compartment_columns
+      : [...(sum.compartments || []), "BULK"];
 
-    const blkCsvQs = new URLSearchParams();
-    if (activeCohort) blkCsvQs.set("cohort", activeCohort);
-    if (state.icsToken) blkCsvQs.set("token", state.icsToken);
-
-    const libCsvQs = new URLSearchParams({ project_slug: proj.slug });
-    if (activeType) libCsvQs.set("lib_type", activeType);
-    if (activeCohort) libCsvQs.set("cohort", activeCohort);
-    if (state.projectRnaStatus) libCsvQs.set("status_filter", state.projectRnaStatus);
-    if (state.projectRnaComp) libCsvQs.set("compartment", state.projectRnaComp);
-    if (state.query) libCsvQs.set("search", state.query);
-    if (state.icsToken) libCsvQs.set("token", state.icsToken);
-
-    const fmtPct = (num, den) => (den > 0 ? `${Math.round((num / den) * 100)}%` : "—");
-    const fmtUnseqDetail = (s) => {
-      if (!s.unsequenced) return `<span class="muted">0</span>`;
-      const parts = [];
-      if (s.pending_pool) parts.push(`${s.pending_pool.toLocaleString()} pending pool`);
-      if (s.hold) parts.push(`${s.hold.toLocaleString()} hold`);
-      return `<strong>${s.unsequenced.toLocaleString()}</strong>${parts.length ? ` <span class="muted">(${esc(parts.join(" · "))})</span>` : ""}`;
-    };
-
-    const renderOvRow = (title, sub, s, isLcm = false, isTotal = false) => `
-      <tr class="${isTotal ? "ov-total-row" : ""}">
-        <td>
-          <strong>${esc(title)}</strong>
-          ${sub ? `<span class="muted" style="margin-left:6px;font-weight:400">${esc(sub)}</span>` : ""}
-        </td>
-        <td class="rna-num">
-          ${s.blocks.toLocaleString()}
-          ${
-            isLcm && s.blocks > 0
-              ? ` <span class="chip ${s.complete_blocks === s.blocks ? "rna-st-sequenced" : ""}" id="ov-lcm-comp-chip" style="margin-left:6px">${(s.complete_blocks || 0).toLocaleString()} / ${s.blocks.toLocaleString()} complete</span>`
-              : ""
-          }
-        </td>
-        <td class="rna-num"><strong>${s.prepared.toLocaleString()}</strong></td>
-        <td class="rna-num">
-          <span class="chip rna-st-sequenced"><strong>${s.sequenced.toLocaleString()}</strong></span>
-          ${s.prepared > 0 ? `<span class="muted" style="margin-left:4px;font-size:12px">(${fmtPct(s.sequenced, s.prepared)})</span>` : ""}
-        </td>
-        <td class="rna-num">${fmtUnseqDetail(s)}</td>
-        <td class="rna-num">
-          <span class="chip ${s.in_analysis > 0 ? "mint" : ""}"><strong>${s.in_analysis.toLocaleString()}</strong></span>
-          ${s.sequenced > 0 ? `<span class="muted" style="margin-left:4px;font-size:12px">(${fmtPct(s.in_analysis, s.sequenced)} of seq)</span>` : ""}
-        </td>
-      </tr>
-    `;
-
-    // Build inner body for LCM (Block Summary vs Individual Libraries) or BULK
-    let detailBody = "";
-    if (totOv.prepared === 0) {
-      detailBody = `
-        <div class="empty">
-          <strong>No RNA-Seq libraries recorded for ${esc(proj.name)}</strong>
-          Click <strong>Import XLSX / CSV</strong> or <strong>+ Add Library</strong> above to add cDNA libraries.
+    if (!patients.length) {
+      return `
+        <div class="rna-stack">
+          <div class="toolbar-row" style="justify-content:flex-end">
+            <button type="button" class="ghost-btn" id="btn-proj-add-rna">+ Add Library</button>
+            <button type="button" class="ghost-btn" id="btn-rna-import">Import XLSX / CSV</button>
+          </div>
+          <div class="empty">
+            <strong>No patients recorded for ${esc(proj.name)}</strong>
+            Click <strong>Import XLSX / CSV</strong> or <strong>+ Add Library</strong> above to add libraries.
+          </div>
         </div>
       `;
-    } else if (activeType === "LCM" && lcmView === "blocks") {
-      const allBlocks = sum.lcm_blocks || [];
-      const completeCnt = allBlocks.filter((b) => b.dissection_complete).length;
-      const incompleteCnt = allBlocks.length - completeCnt;
-      const zeroUsableCnt = allBlocks.filter((b) => b.in_analysis === 0).length;
-      const q = (state.query || "").toLowerCase();
+    }
 
-      const filteredBlocks = allBlocks.filter((b) => {
-        if (state.projectRnaBlockFilter === "incomplete" && b.dissection_complete) return false;
-        if (state.projectRnaBlockFilter === "complete" && !b.dissection_complete) return false;
-        if (state.projectRnaBlockFilter === "zero_usable" && b.in_analysis > 0) return false;
-        if (q) {
-          const hay = [
-            b.block_id,
-            b.cohort,
-            String(b.block_year || ""),
-            b.remark,
-            ...b.compartments.map((c) => c.compartment),
-            ...b.libraries.map((l) => `${l.sample_id} ${l.batch_no} ${l.pooling_date} ${l.notes}`),
-          ]
-            .join(" ")
-            .toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
-      });
+    const completeCnt = patients.filter((b) => b.dissection_complete).length;
+    const incompleteCnt = patients.length - completeCnt;
+    const q = (state.query || "").toLowerCase();
 
-      const blockRowsHtml = filteredBlocks
-        .map((blk) => {
-          const isExp = state.projectExpandedBlocks.has(blk.block_id);
-          const metaParts = [];
-          if (blk.cohort) metaParts.push(blk.cohort);
-          if (blk.block_year != null) metaParts.push(String(blk.block_year));
+    const filteredPatients = patients.filter((b) => {
+      if (state.projectRnaBlockFilter === "incomplete" && b.dissection_complete) return false;
+      if (state.projectRnaBlockFilter === "complete" && !b.dissection_complete) return false;
+      if (q) {
+        const hay = [
+          b.block_id,
+          b.cohort,
+          String(b.block_year || ""),
+          b.remark,
+          ...(b.libraries || []).map((l) => `${l.sample_id} ${l.compartment} ${l.batch_no} ${l.pooling_date} ${l.notes}`),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
 
-          const compPills = blk.compartments
-            .map((c) => {
-              const cls = compartmentColorClass(c.compartment);
-              const hasAna = c.in_analysis > 0;
-              const ratio = hasAna
-                ? c.prepared !== c.in_analysis
-                  ? `${c.in_analysis}/${c.prepared}`
-                  : `${c.in_analysis}`
-                : `0/${c.prepared}`;
-              const tip = `${c.compartment}: ${c.in_analysis} used in downstream analysis (${c.prepared} prepped, ${c.sequenced} sequenced)`;
-              return `<span class="comp-pill ${cls} ${hasAna ? "" : "zero-ana"}" title="${esc(tip)}">
-                <span class="comp-dot"></span>${esc(c.compartment)} &middot; ${esc(ratio)}
-              </span>`;
+    const csvQs = new URLSearchParams();
+    if (state.icsToken) csvQs.set("token", state.icsToken);
+
+    const colSubheadersHtml = cols
+      .map((c, idx) => {
+        const cls = compartmentColorClass(c);
+        const edge = `${idx === 0 ? "is-first" : ""} ${idx === cols.length - 1 ? "is-last" : ""}`.trim();
+        return `<th class="comp-sub-th ${edge}"><span class="comp-pill ${cls}"><span class="comp-dot"></span>${esc(c)}</span></th>`;
+      })
+      .join("");
+
+    const totalTableCols = 4 + cols.length;
+
+    const rowsHtml = filteredPatients
+      .map((pat) => {
+        const isExp = state.projectExpandedBlocks.has(pat.block_id);
+        const cmap = pat.compartment_map || {};
+
+        const compCellsHtml = cols
+          .map((c, idx) => {
+            const st = cmap[c] || { in_analysis: 0, prepared: 0, sequenced: 0 };
+            const edge = `${idx === 0 ? "is-first" : ""} ${idx === cols.length - 1 ? "is-last" : ""}`.trim();
+            if (!st.prepared) {
+              return `<td class="pat-comp-td ${edge}"><span class="pat-zero">0 / 0</span></td>`;
+            }
+            const tip = `${c}: ${st.in_analysis} usable / ${st.prepared} recorded (${st.sequenced} sequenced)`;
+            const chipCls = st.in_analysis > 0 ? "mint" : "rna-st-hold";
+            return `<td class="pat-comp-td ${edge}">
+              <span class="chip ${chipCls} pat-ratio" title="${esc(tip)}"><strong>${st.in_analysis}</strong>&nbsp;/&nbsp;${st.prepared}</span>
+            </td>`;
+          })
+          .join("");
+
+        let subDrawer = "";
+        if (isExp) {
+          const subRows = (pat.libraries || [])
+            .map((lib) => {
+              const stMeta = RNASEQ_STATUS_META[lib.status] || RNASEQ_STATUS_META.prepped;
+              const compLabel = lib.lib_type === "BULK" ? "BULK" : (proj.slug === "Nasal_Polyp" && String(lib.compartment || "").toUpperCase() === "IMMUNE" ? "STROMAL" : (lib.compartment || "ROI"));
+              const cCls = compartmentColorClass(compLabel);
+              const qc = [];
+              if (lib.qpcr_nm != null) qc.push(`${Number(lib.qpcr_nm).toFixed(1)} nM`);
+              if (lib.ts4200_pct != null) qc.push(`${Number(lib.ts4200_pct).toFixed(0)}%`);
+              if (lib.fragment_bp != null) qc.push(`${Math.round(Number(lib.fragment_bp))} bp`);
+              const rds = fmtReads(lib.sequenced_reads);
+              return `<tr data-proj-lib-id="${lib.id}" style="cursor:pointer">
+                <td><span class="comp-pill ${cCls}"><span class="comp-dot"></span>${esc(compLabel)}</span></td>
+                <td class="rna-sid">${esc(lib.sample_id)}</td>
+                <td class="rna-num muted">${lib.batch_no ? `B${esc(lib.batch_no)}` : "—"}${lib.prep_date ? ` · ${esc(lib.prep_date)}` : ""}</td>
+                <td class="rna-num muted">${qc.length ? esc(qc.join(" · ")) : "—"}</td>
+                <td class="rna-num">${lib.pooling_date ? esc(lib.pooling_date) : "—"}${rds ? ` <span class="muted">· ${esc(rds)}</span>` : ""}</td>
+                <td><span class="chip ${stMeta.cls}">${esc(stMeta.shortLabel)}</span></td>
+                <td>${
+                  lib.in_analysis
+                    ? `<span class="chip mint">Usable</span>`
+                    : `<span class="muted" style="font-size:12px">${lib.status === "sequenced" ? "Excluded (QC)" : "—"}</span>`
+                }</td>
+              </tr>`;
             })
             .join("");
 
-          let subDrawer = "";
-          if (isExp) {
-            const subRows = blk.libraries
-              .map((lib) => {
-                const stMeta = RNASEQ_STATUS_META[lib.status] || RNASEQ_STATUS_META.prepped;
-                const cCls = compartmentColorClass(lib.compartment);
-                const qc = [];
-                if (lib.qpcr_nm != null) qc.push(`${Number(lib.qpcr_nm).toFixed(1)} nM`);
-                if (lib.ts4200_pct != null) qc.push(`${Number(lib.ts4200_pct).toFixed(0)}%`);
-                if (lib.fragment_bp != null) qc.push(`${Math.round(Number(lib.fragment_bp))} bp`);
-                const rds = fmtReads(lib.sequenced_reads);
-                return `<tr data-proj-lib-id="${lib.id}" style="cursor:pointer">
-                  <td><span class="comp-pill ${cCls}"><span class="comp-dot"></span>${esc(lib.compartment)}</span></td>
-                  <td class="rna-sid">${esc(lib.sample_id)}</td>
-                  <td class="rna-num muted">${lib.batch_no ? `B${esc(lib.batch_no)}` : "—"}${lib.prep_date ? ` · ${esc(lib.prep_date)}` : ""}</td>
-                  <td class="rna-num muted">${qc.length ? esc(qc.join(" · ")) : "—"}</td>
-                  <td class="rna-num">${lib.pooling_date ? esc(lib.pooling_date) : "—"}${rds ? ` <span class="muted">· ${esc(rds)}</span>` : ""}</td>
-                  <td><span class="chip ${stMeta.cls}">${esc(stMeta.shortLabel)}</span></td>
-                  <td>${
-                    lib.in_analysis
-                      ? `<span class="chip mint">Used in Analysis</span>`
-                      : `<span class="muted" style="font-size:12px">${lib.status === "sequenced" ? "Excluded (QC)" : "—"}</span>`
-                  }</td>
-                </tr>`;
-              })
-              .join("");
-
-            subDrawer = `<tr class="blk-sub-drawer">
-              <td colspan="5">
-                <div class="blk-sub-inner">
-                  <table class="clean-table" style="font-size:12.5px;background:var(--paper);border:1px solid var(--line);border-radius:9px;overflow:hidden">
-                    <thead>
-                      <tr>
-                        <th>Compartment</th>
-                        <th>Sample ID</th>
-                        <th>Batch / Prep</th>
-                        <th>QC Metrics</th>
-                        <th>Pooling / Depth</th>
-                        <th>Status</th>
-                        <th>Downstream Analysis</th>
-                      </tr>
-                    </thead>
-                    <tbody>${subRows}</tbody>
-                  </table>
-                </div>
-              </td>
-            </tr>`;
-          }
-
-          return `<tr class="blk-row ${blk.dissection_complete ? "is-complete" : ""}" data-blk-row="${esc(blk.block_id)}">
-            <td style="width:64px;text-align:center">
-              <input
-                type="checkbox"
-                class="blk-check"
-                data-blk-chk="${esc(blk.block_id)}"
-                ${blk.dissection_complete ? "checked" : ""}
-                title="Mark LCM dissection complete for ${esc(blk.block_id)}"
-              />
-            </td>
-            <td>
-              <button type="button" class="blk-expand-btn" data-blk-exp="${esc(blk.block_id)}" title="Click to inspect individual libraries on ${esc(blk.block_id)}">
-                <span class="blk-caret">${isExp ? "&#9662;" : "&#9656;"}</span>
-                <span class="rna-block-cell">${esc(blk.block_id)}</span>
-              </button>
-              ${metaParts.length ? `<div class="row-sub" style="padding-left:18px;font-size:11.5px">${esc(metaParts.join(" · "))}</div>` : ""}
-            </td>
-            <td class="rna-num">
-              <strong>${blk.prepared}</strong> <span class="muted">prep &middot; ${blk.sequenced} seq${blk.unsequenced ? ` &middot; ${blk.unsequenced} unseq` : ""}</span>
-            </td>
-            <td>
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span class="chip ${blk.in_analysis > 0 ? "mint" : "rna-st-hold"}" style="min-width:74px;justify-content:center;font-variant-numeric:tabular-nums">
-                  <strong>${blk.in_analysis}</strong>&nbsp;/ ${blk.prepared} used
-                </span>
-                ${compPills}
-              </div>
-            </td>
-            <td style="width:28%;min-width:200px">
-              <input
-                type="text"
-                class="blk-remark-in"
-                data-blk-rem="${esc(blk.block_id)}"
-                value="${esc(blk.remark)}"
-                placeholder="Add block remark…"
-              />
-            </td>
-          </tr>${subDrawer}`;
-        })
-        .join("");
-
-      detailBody = `
-        <div class="toolbar-row" style="justify-content:space-between">
-          <div class="seg-group" id="blk-filter-group">
-            <button type="button" class="seg-btn ${state.projectRnaBlockFilter === "" ? "active" : ""}" data-blk-flt="" id="flt-blk-all">All Blocks (${allBlocks.length})</button>
-            <button type="button" class="seg-btn ${state.projectRnaBlockFilter === "incomplete" ? "active" : ""}" data-blk-flt="incomplete" id="flt-blk-inc">Incomplete (${incompleteCnt})</button>
-            <button type="button" class="seg-btn ${state.projectRnaBlockFilter === "complete" ? "active" : ""}" data-blk-flt="complete" id="flt-blk-cmp">Complete (${completeCnt})</button>
-            ${
-              zeroUsableCnt > 0
-                ? `<button type="button" class="seg-btn ${state.projectRnaBlockFilter === "zero_usable" ? "active" : ""}" data-blk-flt="zero_usable">0 Usable (${zeroUsableCnt})</button>`
-                : ""
-            }
-          </div>
-          <span class="muted" style="font-size:12px">Click any Block ID (&rsaquo;) to inspect individual libraries &middot; Checkboxes &amp; remarks save automatically</span>
-        </div>
-
-        ${
-          !filteredBlocks.length
-            ? `<div class="empty">
-                <strong>No LCM blocks match this filter</strong>
-                ${
-                  lcmOv.prepared === 0 && bulkOv.prepared > 0
-                    ? `<div>This project has <strong>${bulkOv.prepared.toLocaleString()} BULK</strong> libraries.</div>
-                       <div style="margin-top:10px"><button type="button" class="ghost-btn" data-proj-rna-type="BULK">Switch to BULK</button></div>`
-                    : `Adjust the block completion filter or search query above.`
-                }
-              </div>`
-            : `<div class="table-card">
-                <table class="rna-blk-table">
+          subDrawer = `<tr class="blk-sub-drawer">
+            <td colspan="${totalTableCols}">
+              <div class="blk-sub-inner">
+                <table class="clean-table" style="font-size:12.5px;background:var(--paper);border:1px solid var(--line);border-radius:9px;overflow:hidden">
                   <thead>
                     <tr>
-                      <th style="text-align:center">Complete</th>
-                      <th>Block ID</th>
-                      <th>Prepared / Sequenced</th>
-                      <th>Used in Downstream Analysis (by Compartment)</th>
-                      <th>Remark</th>
+                      <th>Compartment</th>
+                      <th>Sample ID</th>
+                      <th>Batch / Prep</th>
+                      <th>QC Metrics</th>
+                      <th>Pooling / Depth</th>
+                      <th>Status</th>
+                      <th>Usable</th>
                     </tr>
                   </thead>
-                  <tbody>${blockRowsHtml}</tbody>
+                  <tbody>${subRows}</tbody>
                 </table>
-              </div>`
-        }
-      `;
-    } else {
-      // Individual library table (for BULK or when user toggles LCM -> Individual Libraries)
-      detailBody = buildRnaseqEmbeddedLibrariesHtml(state.projectRnaseq, proj.slug);
-    }
-
-    return `
-      <div class="rna-stack">
-        <!-- Top Cohort Selector (if multi-cohort) & Actions -->
-        <div class="toolbar-row" style="justify-content:space-between">
-          ${
-            cohortCounts.length
-              ? `<div class="seg-group">
-                  <button type="button" class="seg-btn ${!activeCohort ? "active" : ""}" data-proj-cohort="">All Cohorts (${cohortCounts.reduce((a, c) => a + c.count, 0).toLocaleString()})</button>
-                  ${cohortCounts
-                    .map(
-                      (c) =>
-                        `<button type="button" class="seg-btn ${activeCohort === c.cohort ? "active" : ""}" data-proj-cohort="${esc(c.cohort)}">${esc(c.cohort)} (${c.count.toLocaleString()})</button>`
-                    )
-                    .join("")}
-                </div>`
-              : `<span class="muted">Library preparation, sequencing, downstream QC pass summary, and block dissection checklist</span>`
-          }
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <button type="button" class="ghost-btn" id="btn-proj-add-rna">+ Add Library</button>
-            <button type="button" class="ghost-btn" id="btn-rna-import">Import XLSX / CSV</button>
-            ${
-              lcmOv.blocks > 0
-                ? `<a class="ghost-btn" href="/api/projects/${encodeURIComponent(proj.slug)}/rnaseq-blocks.csv?${blkCsvQs.toString()}" download style="text-decoration:none">Export Blocks CSV</a>`
-                : ""
-            }
-            <a class="ghost-btn" href="/api/rnaseq/export.csv?${libCsvQs.toString()}" download style="text-decoration:none">Export Libraries CSV</a>
-          </div>
-        </div>
-
-        <!-- Overview Table: Separated by LCM, BULK, and Total -->
-        <div class="table-card">
-          <table class="rna-ov-table">
-            <thead>
-              <tr>
-                <th>Library Type</th>
-                <th>Blocks</th>
-                <th>Prepared</th>
-                <th>Sequenced</th>
-                <th>Unsequenced</th>
-                <th>Passed QC &amp; Used in Analysis</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${renderOvRow("LCM", "FFPE Tissue Sections", lcmOv, true, false)}
-              ${renderOvRow("BULK", "Pre-isolated RNA", bulkOv, false, false)}
-              ${renderOvRow("Project Total", "", totOv, false, true)}
-            </tbody>
-          </table>
-        </div>
-
-        <!-- LCM vs BULK Section Switch + LCM View Mode -->
-        ${
-          totOv.prepared > 0
-            ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-                <div class="rna-type-bar" role="tablist" aria-label="Project library type">
-                  <button type="button" class="rna-type-btn ${activeType === "LCM" ? "active" : ""}" data-proj-rna-type="LCM">
-                    <span class="rna-type-title">
-                      <strong>LCM</strong>
-                      <small>${lcmOv.blocks.toLocaleString()} blocks &middot; ${lcmOv.in_analysis.toLocaleString()} in analysis</small>
-                    </span>
-                    <span class="rna-type-cnt">${lcmOv.prepared.toLocaleString()}</span>
-                  </button>
-                  <button type="button" class="rna-type-btn ${activeType === "BULK" ? "active" : ""}" data-proj-rna-type="BULK">
-                    <span class="rna-type-title">
-                      <strong>BULK</strong>
-                      <small>${bulkOv.blocks.toLocaleString()} blocks &middot; ${bulkOv.in_analysis.toLocaleString()} in analysis</small>
-                    </span>
-                    <span class="rna-type-cnt">${bulkOv.prepared.toLocaleString()}</span>
-                  </button>
-                </div>
-
-                ${
-                  activeType === "LCM"
-                    ? `<div class="seg-group">
-                        <button type="button" class="seg-btn ${lcmView === "blocks" ? "active" : ""}" data-lcm-subview="blocks">Block Dissection Summary (${lcmOv.blocks.toLocaleString()})</button>
-                        <button type="button" class="seg-btn ${lcmView === "libraries" ? "active" : ""}" data-lcm-subview="libraries">Individual LCM Libraries (${lcmOv.prepared.toLocaleString()})</button>
-                      </div>`
-                    : ""
-                }
-              </div>`
-            : ""
+              </div>
+            </td>
+          </tr>`;
         }
 
-        ${detailBody}
-      </div>
-    `;
-  }
-
-  function buildRnaseqEmbeddedLibrariesHtml(rnaData, projectSlug) {
-    const {
-      libraries = [],
-      status_counts = { all: 0, sequenced: 0, prepped: 0, hold: 0, in_analysis: 0 },
-      compartment_counts = [],
-    } = rnaData || {};
-    const activeType = state.projectRnaType;
-    const activeStatus = state.projectRnaStatus;
-    const activeComp = state.projectRnaComp;
-
-    const blockLibCounts = new Map();
-    for (const lib of libraries) {
-      blockLibCounts.set(lib.block_id, (blockLibCounts.get(lib.block_id) || 0) + 1);
-    }
-
-    let prevBlock = "";
-    const rowsHtml = libraries
-      .map((lib) => {
-        const isBlockStart = lib.block_id !== prevBlock;
-        prevBlock = lib.block_id;
-        const bCnt = blockLibCounts.get(lib.block_id) || 1;
-        const compLabel = lib.compartment || (lib.lib_type === "BULK" ? "BULK" : "ROI");
-        const compCls = compartmentColorClass(compLabel);
-        const stMeta = RNASEQ_STATUS_META[lib.status] || RNASEQ_STATUS_META.prepped;
-
-        const qcParts = [];
-        if (lib.qpcr_nm != null) qcParts.push(`${Number(lib.qpcr_nm).toFixed(1)} nM`);
-        if (lib.ts4200_pct != null) qcParts.push(`${Number(lib.ts4200_pct).toFixed(0)}%`);
-        if (lib.fragment_bp != null) qcParts.push(`${Math.round(Number(lib.fragment_bp))} bp`);
-        if (activeType === "LCM" && lib.area != null) {
-          const kArea = Number(lib.area) >= 1000 ? `${Math.round(Number(lib.area) / 1000)}k µm²` : `${Math.round(Number(lib.area))} µm²`;
-          qcParts.push(kArea);
-        }
-
-        const prepParts = [];
-        if (lib.batch_no) prepParts.push(`B${lib.batch_no}`);
-        if (lib.prep_date) prepParts.push(lib.prep_date);
-        if (lib.pcr_index) prepParts.push(`idx ${lib.pcr_index}`);
-
-        const readsLabel = fmtReads(lib.sequenced_reads);
-        const poolText = lib.pooling_date
-          ? `${esc(lib.pooling_date)}${readsLabel ? ` <span class="muted">· ${esc(readsLabel)}</span>` : ""}`
-          : readsLabel
-          ? `<span class="muted">${esc(readsLabel)}</span>`
-          : `<span class="muted">—</span>`;
-
-        const meta = [lib.cohort, lib.block_year != null ? String(lib.block_year) : ""].filter(Boolean).join(" · ");
-
-        return `<tr class="${isBlockStart ? "block-start" : ""}" data-rna-id="${lib.id}">
+        return `<tr class="blk-row ${pat.dissection_complete ? "is-complete" : ""}" data-blk-row="${esc(pat.block_id)}">
           <td>
-            ${
-              isBlockStart
-                ? `<div class="rna-block-cell">${esc(lib.block_id)}${bCnt > 1 ? `<span class="rna-block-cnt">&times;${bCnt}</span>` : ""}</div>
-                   ${meta ? `<div class="row-sub" style="font-size:11.5px">${esc(meta)}</div>` : ""}`
-                : `<div class="rna-block-cont">&#8627; ${esc(lib.block_id)}</div>`
-            }
+            <button type="button" class="blk-expand-btn" data-blk-exp="${esc(pat.block_id)}" title="Click to inspect individual libraries for ${esc(pat.block_id)}">
+              <span class="blk-caret">${isExp ? "&#9662;" : "&#9656;"}</span>
+              <span class="rna-block-cell">${esc(pat.block_id)}</span>
+            </button>
           </td>
-          <td><span class="comp-pill ${compCls}"><span class="comp-dot"></span>${esc(compLabel)}</span></td>
-          <td>
-            <span class="rna-sid">${esc(lib.sample_id)}</span>
-            ${lib.notes ? `<div class="row-sub" style="font-size:11.5px">${esc(lib.notes)}</div>` : ""}
+          <td>${patientTypeChipHtml(pat.cohort)}</td>
+          ${compCellsHtml}
+          <td style="width:76px;text-align:center">
+            <input
+              type="checkbox"
+              class="blk-check"
+              data-blk-chk="${esc(pat.block_id)}"
+              ${pat.dissection_complete ? "checked" : ""}
+              title="Mark complete for ${esc(pat.block_id)}"
+            />
           </td>
-          <td class="rna-num muted">${prepParts.length ? esc(prepParts.join(" · ")) : "—"}</td>
-          <td class="rna-num muted">${qcParts.length ? esc(qcParts.join(" · ")) : "—"}</td>
-          <td class="rna-num">${poolText}</td>
-          <td><span class="chip ${stMeta.cls}">${esc(stMeta.shortLabel)}</span></td>
-          <td>${
-            lib.in_analysis
-              ? `<span class="chip mint">Used in Analysis</span>`
-              : `<span class="muted" style="font-size:12px">${lib.status === "sequenced" ? "Excluded (QC)" : "—"}</span>`
-          }</td>
-        </tr>`;
+          <td style="width:24%;min-width:190px">
+            <input
+              type="text"
+              class="blk-remark-in"
+              data-blk-rem="${esc(pat.block_id)}"
+              value="${esc(pat.remark)}"
+              placeholder="Add remark…"
+            />
+          </td>
+        </tr>${subDrawer}`;
       })
       .join("");
 
     return `
-      <div class="toolbar-row" style="justify-content:space-between">
-        <div class="seg-group" style="flex-wrap:wrap">
-          ${[
-            ["", `All (${(status_counts.all || 0).toLocaleString()})`],
-            ["in_analysis", `Used in Analysis (${(status_counts.in_analysis || 0).toLocaleString()})`],
-            ["sequenced", `Sequenced (${(status_counts.sequenced || 0).toLocaleString()})`],
-            ["prepped", `Pending Pool (${(status_counts.prepped || 0).toLocaleString()})`],
-            ["hold", `Hold (${(status_counts.hold || 0).toLocaleString()})`],
-          ]
-            .map(
-              ([k, lbl]) =>
-                `<button type="button" class="seg-btn ${activeStatus === k ? "active" : ""}" data-rna-st="${k}">${esc(lbl)}</button>`
-            )
-            .join("")}
+      <div class="rna-stack">
+        <div class="toolbar-row" style="justify-content:space-between">
+          <div class="seg-group" id="blk-filter-group">
+            <button type="button" class="seg-btn ${state.projectRnaBlockFilter === "" ? "active" : ""}" data-blk-flt="" id="flt-blk-all">All (${patients.length})</button>
+            <button type="button" class="seg-btn ${state.projectRnaBlockFilter === "incomplete" ? "active" : ""}" data-blk-flt="incomplete" id="flt-blk-inc">Incomplete (${incompleteCnt})</button>
+            <button type="button" class="seg-btn ${state.projectRnaBlockFilter === "complete" ? "active" : ""}" data-blk-flt="complete" id="flt-blk-cmp">Complete (${completeCnt})</button>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button type="button" class="ghost-btn" id="btn-proj-add-rna">+ Add Library</button>
+            <a class="ghost-btn" href="/api/projects/${encodeURIComponent(proj.slug)}/rnaseq-blocks.csv${csvQs.toString() ? `?${csvQs.toString()}` : ""}" download style="text-decoration:none">Export CSV</a>
+          </div>
         </div>
+
         ${
-          activeType === "LCM" && compartment_counts.length
-            ? `<div class="rna-comp-strip">
-                ${compartment_counts
-                  .map((cc) => {
-                    const cls = compartmentColorClass(cc.compartment);
-                    const sel = activeComp === cc.compartment;
-                    const dim = activeComp && !sel;
-                    return `<button type="button" class="comp-pill ${cls} ${sel ? "selected" : ""} ${dim ? "dimmed" : ""}" data-rna-comp="${esc(cc.compartment)}">
-                      <span class="comp-dot"></span>${esc(cc.compartment)} <span>${cc.count}</span>
-                    </button>`;
-                  })
-                  .join("")}
+          !filteredPatients.length
+            ? `<div class="empty"><strong>No patients match this filter</strong>Adjust the completion filter or search query above.</div>`
+            : `<div class="table-card">
+                <table class="rna-blk-table">
+                  <thead>
+                    <tr>
+                      <th rowspan="2">Patient ID</th>
+                      <th rowspan="2">Patient Type</th>
+                      <th colspan="${cols.length}" class="comp-group-th">Compartments <span class="muted" style="font-weight:450;font-size:11px">(usable / recorded)</span></th>
+                      <th rowspan="2" style="text-align:center">Complete</th>
+                      <th rowspan="2">Remark</th>
+                    </tr>
+                    <tr>
+                      ${colSubheadersHtml}
+                    </tr>
+                  </thead>
+                  <tbody>${rowsHtml}</tbody>
+                </table>
               </div>`
-            : ""
         }
       </div>
-
-      ${
-        !libraries.length
-          ? `<div class="empty"><strong>No ${esc(activeType)} libraries match this filter</strong></div>`
-          : `<div class="table-card">
-              <table class="rna-table">
-                <thead>
-                  <tr>
-                    <th>Block ID</th>
-                    <th>Compartment</th>
-                    <th>Sample ID</th>
-                    <th>Batch / Prep</th>
-                    <th>QC Metrics</th>
-                    <th>Pooling / Depth</th>
-                    <th>Status</th>
-                    <th>Downstream Analysis</th>
-                  </tr>
-                </thead>
-                <tbody>${rowsHtml}</tbody>
-              </table>
-            </div>`
-      }
     `;
   }
 
   function bindProjectRnaseqTabControls(root, proj) {
     const sum = state.projectRnaSummary;
-    const allBlocks = sum?.lcm_blocks || [];
+    const allBlocks = sum?.patients || sum?.lcm_blocks || [];
 
     root.querySelector("#btn-proj-add-rna")?.addEventListener("click", () =>
-      openRnaseqLibrarySheet(null, proj.slug, state.projectRnaType)
+      openRnaseqLibrarySheet(null, proj.slug, "LCM")
     );
     root.querySelector("#btn-rna-import")?.addEventListener("click", () =>
       openRnaseqImportSheet(proj.slug)
-    );
-
-    root.querySelectorAll("[data-proj-cohort]").forEach((btn) =>
-      btn.addEventListener("click", async () => {
-        state.projectRnaCohort = btn.dataset.projCohort || "";
-        state.projectRnaComp = "";
-        await loadProjectRnaseq(proj.slug);
-        renderCanvas();
-      })
-    );
-
-    root.querySelectorAll("[data-proj-rna-type]").forEach((btn) =>
-      btn.addEventListener("click", async () => {
-        state.projectRnaType = btn.dataset.projRnaType;
-        state.projectRnaTypeLocked = true;
-        state.projectRnaComp = "";
-        state.projectRnaStatus = "";
-        await loadProjectRnaseq(proj.slug);
-        renderCanvas();
-      })
-    );
-
-    root.querySelectorAll("[data-lcm-subview]").forEach((btn) =>
-      btn.addEventListener("click", () => {
-        state.projectRnaLcmView = btn.dataset.lcmSubview;
-        renderCanvas();
-      })
     );
 
     root.querySelectorAll("[data-blk-flt]").forEach((btn) =>
@@ -2246,7 +1924,7 @@
       })
     );
 
-    // Expand / collapse block inline libraries
+    // Expand / collapse patient inline libraries
     root.querySelectorAll("[data-blk-exp]").forEach((btn) =>
       btn.addEventListener("click", () => {
         const bid = btn.dataset.blkExp;
@@ -2256,7 +1934,7 @@
       })
     );
 
-    // Click library row inside expanded block drawer
+    // Click library row inside expanded patient drawer
     root.querySelectorAll("[data-proj-lib-id]").forEach((tr) =>
       tr.addEventListener("click", () => {
         const lid = Number(tr.dataset.projLibId);
@@ -2270,7 +1948,7 @@
       })
     );
 
-    // Dissection complete checkbox — instant optimistic update + persistent PUT
+    // Complete checkbox — instant optimistic update + persistent PUT
     root.querySelectorAll("[data-blk-chk]").forEach((chk) =>
       chk.addEventListener("change", async () => {
         const bid = chk.dataset.blkChk;
@@ -2282,15 +1960,6 @@
 
         const compCnt = allBlocks.filter((b) => b.dissection_complete).length;
         const incCnt = allBlocks.length - compCnt;
-        if (sum?.overview?.lcm) {
-          sum.overview.lcm.complete_blocks = compCnt;
-          sum.overview.lcm.incomplete_blocks = incCnt;
-        }
-        const ovChip = root.querySelector("#ov-lcm-comp-chip");
-        if (ovChip) {
-          ovChip.textContent = `${compCnt.toLocaleString()} / ${allBlocks.length.toLocaleString()} complete`;
-          ovChip.classList.toggle("rna-st-sequenced", compCnt === allBlocks.length && allBlocks.length > 0);
-        }
         const btnInc = root.querySelector("#flt-blk-inc");
         if (btnInc) btnInc.textContent = `Incomplete (${incCnt})`;
         const btnCmp = root.querySelector("#flt-blk-cmp");
@@ -2306,7 +1975,7 @@
       })
     );
 
-    // Block remark input — saves automatically on change / Enter without stealing focus
+    // Patient remark input — saves automatically on change / Enter without stealing focus
     root.querySelectorAll("[data-blk-rem]").forEach((inp) => {
       const saveRemark = async () => {
         const bid = inp.dataset.blkRem;
@@ -2329,11 +1998,6 @@
         }
       });
     });
-
-    // Bind embedded individual-libraries table controls when active
-    if (state.projectRnaType === "BULK" || state.projectRnaLcmView === "libraries") {
-      bindRnaseqControls(root, state.projectRnaseq, proj.slug, true);
-    }
   }
 
   /* --- 4. RNA-SEQ LIBRARY TRACKER (LCM / BULK, Project Toggle, Block-Ordered & Color Compartments) --- */

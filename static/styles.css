@@ -1745,6 +1745,50 @@ button.comp-pill.selected {
   white-space: nowrap;
 }
 
+.rna-blk-table thead th.comp-group-th {
+  text-align: center;
+  border-left: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.rna-blk-table thead th.comp-sub-th {
+  text-align: center;
+  padding: 6px 10px;
+}
+
+.rna-blk-table thead th.comp-sub-th.is-first,
+.rna-blk-table td.pat-comp-td.is-first {
+  border-left: 1px solid var(--line);
+}
+
+.rna-blk-table thead th.comp-sub-th.is-last,
+.rna-blk-table td.pat-comp-td.is-last {
+  border-right: 1px solid var(--line);
+}
+
+.pat-comp-td {
+  text-align: center !important;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pat-ratio {
+  min-width: 48px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.pat-zero {
+  font-size: 12px;
+  color: var(--mute);
+  opacity: 0.42;
+  font-variant-numeric: tabular-nums;
+}
+
 .rna-blk-table tr:last-child td {
   border-bottom: 0;
 }

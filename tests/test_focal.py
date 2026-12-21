@@ -461,7 +461,10 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
             [("date_serial", "45900"), ("num", "250002"), ("str", "TONSIL"), ("str", "250002_01_02A_CRYPT"), ("str", "FFPE_tissue_block_sections"), ("num", "90"), ("str", "01_02A"), ("str", "CRYPT"), ("str", "RETRY"), ("str", "")],
             [("date_serial", "45900"), ("num", "250020"), ("str", "HNSCCUP"), ("str", "250020_STF001_A2_TUM"), ("str", "FFPE_tissue_block_sections"), ("num", "91"), ("str", "STF001_A2"), ("str", "TUM"), ("num", "12.1"), ("str", "NA")],
             [("date_serial", "45900"), ("num", "250030"), ("str", "NP"), ("str", "250030_BLK10"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "BLK_10"), ("str", "NA"), ("str", "NA"), ("str", "2025-09-10")],
+            [("date_serial", "45900"), ("num", "250034"), ("str", "NP"), ("str", "250034_BLK10_IMM"), ("str", "FFPE_tissue_block_sections"), ("num", "92"), ("str", "BLK_10"), ("str", "IMMUNE"), ("num", "19.5"), ("str", "2025-09-10")],
             [("date_serial", "45900"), ("num", "250031"), ("str", "NP"), ("str", "250031_BLK2"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "BLK_2"), ("str", "NA"), ("str", "NA"), ("str", "")],
+            # Prospective CPB cohort block must be retained under Nasal_Polyp as Prospective
+            [("date_serial", "45900"), ("num", "260531"), ("str", "NP"), ("str", "260531_CPB001_CT1"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "CPB001"), ("str", "NA"), ("num", "15.0"), ("str", "2026-10-01")],
             # Legacy *NP suffix block must be removed from Nasal_Polyp
             [("date_serial", "45900"), ("num", "250032"), ("str", "NP"), ("str", "250032_224NP"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "224NP"), ("str", "NA"), ("str", "NA"), ("str", "")],
             # Misattributed IP block in NP must be re-attributed to Inverted_Papilloma
@@ -482,7 +485,7 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
 
     # Level 1 & 2: LCM -> Unknown_Primary has both HNSCCUP and TONSIL cohorts, naturally ordered by block_id
     up_view = client.get("/api/rnaseq?lib_type=LCM&project_slug=Unknown_Primary").json()
-    assert up_view["type_counts"] == {"LCM": 3, "BULK": 3, "ALL": 6}
+    assert up_view["type_counts"] == {"LCM": 4, "BULK": 4, "ALL": 8}
     assert [lib["block_id"] for lib in up_view["libraries"]] == ["01_02A", "01_10A", "STF001_A2"]
     assert {c["cohort"]: c["count"] for c in up_view["cohort_counts"]} == {"TONSIL": 2, "HNSCCUP": 1}
     # Non-numeric qPCR string 'RETRY' was preserved safely in notes
@@ -494,11 +497,20 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
     tonsil_only = client.get("/api/rnaseq?lib_type=LCM&project_slug=Unknown_Primary&cohort=TONSIL").json()
     assert tonsil_only["total_matching"] == 2
 
-    # Natural block_id sort + NP/AP clinical filtering: BLK_2 (AP) before BLK_10 (NP), 224NP dropped, BLK_99 moved to Inverted_Papilloma
+    # Natural block_id sort + NP/AP/Prospective filtering + IMMUNE->STROMAL mapping
     np_bulk = client.get("/api/rnaseq?lib_type=BULK&project_slug=Nasal_Polyp").json()
-    assert [lib["block_id"] for lib in np_bulk["libraries"]] == ["BLK_2", "BLK_10"]
-    assert [lib["cohort"] for lib in np_bulk["libraries"]] == ["AP", "NP"]
+    assert [lib["block_id"] for lib in np_bulk["libraries"]] == ["BLK_2", "BLK_10", "CPB001"]
+    assert [lib["cohort"] for lib in np_bulk["libraries"]] == ["AP", "NP", "Prospective"]
     assert np_bulk["libraries"][0]["compartment"] == "BULK"
+    np_sum = client.get("/api/projects/Nasal_Polyp/rnaseq-summary").json()
+    assert np_sum["compartment_columns"] == ["STROMAL", "EPITHELIAL", "SEROMUCOGLAND", "BULK"]
+    assert [(p["block_id"], p["cohort"]) for p in np_sum["patients"]] == [
+        ("BLK_2", "AP"),
+        ("BLK_10", "NP"),
+        ("CPB001", "Prospective"),
+    ]
+    assert np_sum["patients"][1]["compartment_map"]["STROMAL"]["prepared"] == 1
+    assert np_sum["patients"][1]["compartment_map"]["BULK"]["prepared"] == 1
     ip_bulk = client.get("/api/rnaseq?lib_type=BULK&project_slug=Inverted_Papilloma").json()
     assert [lib["block_id"] for lib in ip_bulk["libraries"]] == ["BLK_99"]
 
@@ -526,7 +538,7 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
 
     # Briefing and CSV export (including token-authenticated download for desktop wrappers)
     brief = client.get("/api/briefing").json()
-    assert brief["rnaseq_counts"]["total"] == 7
+    assert brief["rnaseq_counts"]["total"] == 9
     ics_tok = admin["ics_token"]
     client.cookies.clear()
     csv_resp = client.get(f"/api/rnaseq/export.csv?project_slug=Unknown_Primary&token={ics_tok}")

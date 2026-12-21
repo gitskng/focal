@@ -1111,7 +1111,10 @@ def update_rnaseq_library(lib_id: int, fields: dict[str, Any]) -> dict[str, Any]
         for str_key in ("cohort", "prep_date", "protocol_version", "batch_no", "pcr_index", "pooling_date", "old_id", "notes"):
             if str_key in fields and fields[str_key] is not None:
                 val = str(fields[str_key]).strip()
-                updates[str_key] = val.upper() if str_key == "cohort" else val
+                if str_key == "cohort":
+                    updates[str_key] = "Prospective" if val.lower() == "prospective" else val.upper()
+                else:
+                    updates[str_key] = val
         for int_key in ("stt", "block_year", "sequenced_reads"):
             if int_key in fields:
                 updates[int_key] = _clean_opt_int(fields[int_key])
@@ -1242,8 +1245,8 @@ def get_rnaseq_view(
         if len(cohort_map) > 1
         else []
     )
-    valid_cohorts = {c["cohort"] for c in cohort_counts}
-    eff_cohort = norm_cohort if norm_cohort in valid_cohorts else ""
+    valid_cohorts = {c["cohort"].upper(): c["cohort"] for c in cohort_counts}
+    eff_cohort = valid_cohorts.get(norm_cohort, "")
     after_cohort = [x for x in after_proj if not eff_cohort or x["cohort"] == eff_cohort]
 
     # 4. Status counts (sequenced / prepped / hold)
@@ -1423,9 +1426,17 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
         if len(cohort_map) > 1
         else []
     )
-    valid_cohorts = {c["cohort"] for c in cohort_counts}
-    eff_cohort = norm_cohort if norm_cohort in valid_cohorts else ""
+    valid_cohorts = {c["cohort"].upper(): c["cohort"] for c in cohort_counts}
+    eff_cohort = valid_cohorts.get(norm_cohort, "")
     scoped_libs = [x for x in all_libs if not eff_cohort or x["cohort"] == eff_cohort]
+
+    def _lib_comp_col(x: dict[str, Any]) -> str:
+        if x["lib_type"] == "BULK":
+            return "BULK"
+        c = (x["compartment"] or "ROI").strip().upper()
+        if ps == "Nasal_Polyp" and c == "IMMUNE":
+            return "STROMAL"
+        return c or "ROI"
 
     def _summarize_slice(items: list[dict[str, Any]]) -> dict[str, int]:
         blocks = {x["block_id"] for x in items}
@@ -1451,27 +1462,41 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
     lcm_ov = _summarize_slice(lcm_libs)
     bulk_ov = _summarize_slice(bulk_libs)
 
-    # Order observed LCM compartments by frequency
+    # Order LCM compartments (STROMAL, EPITHELIAL, SEROMUCOGLAND for Nasal_Polyp; frequency order otherwise)
     comp_freq: dict[str, int] = {}
     for x in lcm_libs:
-        c = x["compartment"] or "ROI"
+        c = _lib_comp_col(x)
         comp_freq[c] = comp_freq.get(c, 0) + 1
-    ordered_compartments = [k for k, _ in sorted(comp_freq.items(), key=lambda kv: (-kv[1], kv[0]))]
-    comp_order_idx = {c: i for i, c in enumerate(ordered_compartments)}
+    freq_ordered = [k for k, _ in sorted(comp_freq.items(), key=lambda kv: (-kv[1], kv[0]))]
+    if ps == "Nasal_Polyp":
+        np_pref = ["STROMAL", "EPITHELIAL", "SEROMUCOGLAND"]
+        ordered_compartments = (
+            np_pref + [c for c in freq_ordered if c not in np_pref]
+            if scoped_libs
+            else []
+        )
+    else:
+        ordered_compartments = freq_ordered
 
-    # Group LCM libraries by block_id
+    compartment_columns = [*ordered_compartments, "BULK"] if scoped_libs else []
+    col_order_idx = {c: i for i, c in enumerate(compartment_columns)}
+
+    # Group ALL libraries (LCM + BULK) by patient / block_id
     by_block: dict[str, list[dict[str, Any]]] = {}
-    for x in lcm_libs:
+    for x in scoped_libs:
         by_block.setdefault(x["block_id"], []).append(x)
 
-    lcm_blocks_out: list[dict[str, Any]] = []
-    complete_blocks = 0
+    patients_out: list[dict[str, Any]] = []
+    complete_patients = 0
+    complete_lcm_blocks = 0
+    lcm_block_ids = {x["block_id"] for x in lcm_libs}
+
     for bid in sorted(by_block.keys(), key=natural_sort_key):
         blibs = sorted(
             by_block[bid],
             key=lambda x: (
-                comp_order_idx.get(x["compartment"], 999),
-                x["compartment"],
+                col_order_idx.get(_lib_comp_col(x), 999),
+                _lib_comp_col(x),
                 x["stt"] if x["stt"] is not None else 0,
                 x["sample_id"],
             ),
@@ -1479,22 +1504,24 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
         bmeta = block_notes.get(bid, {"dissection_complete": False, "remark": "", "updated_at": ""})
         is_comp = bool(bmeta["dissection_complete"])
         if is_comp:
-            complete_blocks += 1
+            complete_patients += 1
+            if bid in lcm_block_ids:
+                complete_lcm_blocks += 1
 
-        per_comp: dict[str, dict[str, int]] = {}
+        comp_map: dict[str, dict[str, Any]] = {
+            c: {"compartment": c, "prepared": 0, "sequenced": 0, "in_analysis": 0}
+            for c in compartment_columns
+        }
         for x in blibs:
-            c = x["compartment"] or "ROI"
-            entry = per_comp.setdefault(c, {"compartment": c, "prepared": 0, "sequenced": 0, "in_analysis": 0})
+            c = _lib_comp_col(x)
+            entry = comp_map.setdefault(c, {"compartment": c, "prepared": 0, "sequenced": 0, "in_analysis": 0})
             entry["prepared"] += 1
             if x["status"] == "sequenced":
                 entry["sequenced"] += 1
             if x["in_analysis"]:
                 entry["in_analysis"] += 1
 
-        comp_list = sorted(
-            per_comp.values(),
-            key=lambda e: (comp_order_idx.get(e["compartment"], 999), e["compartment"]),
-        )
+        comp_list = [e for e in comp_map.values() if e["prepared"] > 0]
         prep_n = len(blibs)
         seq_n = sum(1 for x in blibs if x["status"] == "sequenced")
         pend_n = sum(1 for x in blibs if x["status"] == "prepped")
@@ -1503,7 +1530,7 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
         cohorts_here = sorted({x["cohort"] for x in blibs if x["cohort"]})
         years_here = [x["block_year"] for x in blibs if x["block_year"] is not None]
 
-        lcm_blocks_out.append(
+        patients_out.append(
             {
                 "block_id": bid,
                 "cohort": "/".join(cohorts_here),
@@ -1517,12 +1544,15 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
                 "hold": hold_n,
                 "in_analysis": ana_n,
                 "compartments": comp_list,
+                "compartment_map": comp_map,
                 "libraries": blibs,
             }
         )
 
-    lcm_ov["complete_blocks"] = complete_blocks
-    lcm_ov["incomplete_blocks"] = len(lcm_blocks_out) - complete_blocks
+    tot_ov["complete_blocks"] = complete_patients
+    tot_ov["incomplete_blocks"] = len(patients_out) - complete_patients
+    lcm_ov["complete_blocks"] = complete_lcm_blocks
+    lcm_ov["incomplete_blocks"] = len(lcm_block_ids) - complete_lcm_blocks
 
     bulk_libs_sorted = sorted(
         bulk_libs,
@@ -1544,7 +1574,9 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
             "bulk": bulk_ov,
         },
         "compartments": ordered_compartments,
-        "lcm_blocks": lcm_blocks_out,
+        "compartment_columns": compartment_columns,
+        "patients": patients_out,
+        "lcm_blocks": patients_out,
         "bulk_libraries": bulk_libs_sorted,
     }
 
