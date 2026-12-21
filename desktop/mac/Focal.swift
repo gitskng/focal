@@ -56,9 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func freeLocalPort() -> Int {
-        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard sock >= 0 else { return 18765 }
-        defer { close(sock) }
+        defer { _ = Darwin.close(sock) }
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
@@ -66,14 +66,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
         let bindRes = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                Darwin.bind(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         guard bindRes == 0 else { return 18765 }
         var len = socklen_t(MemoryLayout<sockaddr_in>.size)
         _ = withUnsafeMutablePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(sock, $0, &len)
+                Darwin.getsockname(sock, $0, &len)
             }
         }
         return Int(UInt16(bigEndian: addr.sin_port))
@@ -139,9 +139,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func canConnect(port: Int) -> Bool {
-        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard sock >= 0 else { return false }
-        defer { close(sock) }
+        defer { _ = Darwin.close(sock) }
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
@@ -149,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         return rc == 0
