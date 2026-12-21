@@ -1784,16 +1784,15 @@
               const stMeta = RNASEQ_STATUS_META[lib.status] || RNASEQ_STATUS_META.prepped;
               const compLabel = lib.lib_type === "BULK" ? "BULK" : (proj.slug === "Nasal_Polyp" && String(lib.compartment || "").toUpperCase() === "IMMUNE" ? "STROMAL" : (lib.compartment || "ROI"));
               const cCls = compartmentColorClass(compLabel);
-              const qc = [];
-              if (lib.qpcr_nm != null) qc.push(`${Number(lib.qpcr_nm).toFixed(1)} nM`);
-              if (lib.ts4200_pct != null) qc.push(`${Number(lib.ts4200_pct).toFixed(0)}%`);
-              if (lib.fragment_bp != null) qc.push(`${Math.round(Number(lib.fragment_bp))} bp`);
+              const qpcr = lib.qpcr_nm != null ? Number(lib.qpcr_nm).toFixed(2) : "—";
+              const tsPct = lib.ts4200_pct != null ? Number(lib.ts4200_pct).toFixed(1) : "—";
               const rds = fmtReads(lib.sequenced_reads);
               return `<tr data-proj-lib-id="${lib.id}" style="cursor:pointer">
                 <td><span class="comp-pill ${cCls}"><span class="comp-dot"></span>${esc(compLabel)}</span></td>
                 <td class="rna-sid">${esc(lib.sample_id)}</td>
                 <td class="rna-num muted">${lib.batch_no ? `B${esc(lib.batch_no)}` : "—"}${lib.prep_date ? ` · ${esc(lib.prep_date)}` : ""}</td>
-                <td class="rna-num muted">${qc.length ? esc(qc.join(" · ")) : "—"}</td>
+                <td class="rna-num muted">${esc(qpcr)}</td>
+                <td class="rna-num muted">${esc(tsPct)}</td>
                 <td class="rna-num">${lib.pooling_date ? esc(lib.pooling_date) : "—"}${rds ? ` <span class="muted">· ${esc(rds)}</span>` : ""}</td>
                 <td><span class="chip ${stMeta.cls}">${esc(stMeta.shortLabel)}</span></td>
                 <td>${
@@ -1814,7 +1813,8 @@
                       <th>Compartment</th>
                       <th>Sample ID</th>
                       <th>Batch / Prep</th>
-                      <th>QC Metrics</th>
+                      <th>qPCR (nM)</th>
+                      <th>TapeStation (%)</th>
                       <th>Pooling / Depth</th>
                       <th>Status</th>
                       <th>Usable</th>
@@ -2051,18 +2051,16 @@
 
     const rowsHtml = shownLibs
       .map((lib) => {
-        const qcParts = [];
-        if (lib.qpcr_nm != null) qcParts.push(`${Number(lib.qpcr_nm).toFixed(1)} nM`);
-        if (lib.ts4200_pct != null) qcParts.push(`${Number(lib.ts4200_pct).toFixed(0)}%`);
-        if (lib.fragment_bp != null) qcParts.push(`${Math.round(Number(lib.fragment_bp))} bp`);
-
+        const qpcr = lib.qpcr_nm != null ? Number(lib.qpcr_nm).toFixed(2) : "—";
+        const tsPct = lib.ts4200_pct != null ? Number(lib.ts4200_pct).toFixed(1) : "—";
         const readsLabel = fmtReads(lib.sequenced_reads);
         const isSeq = lib.status === "sequenced";
 
         return `<tr data-rna-id="${lib.id}">
           <td class="rna-sid">${esc(lib.sample_id)}</td>
           <td class="rna-num muted">${lib.prep_date ? esc(lib.prep_date) : "—"}</td>
-          <td class="rna-num muted">${qcParts.length ? esc(qcParts.join(" · ")) : "—"}</td>
+          <td class="rna-num muted">${esc(qpcr)}</td>
+          <td class="rna-num muted">${esc(tsPct)}</td>
           <td class="rna-num muted">${lib.pooling_date ? esc(lib.pooling_date) : "—"}</td>
           <td class="rna-num"${lib.sequenced_reads ? ` title="${Number(lib.sequenced_reads).toLocaleString()} reads"` : ""}>${readsLabel ? esc(readsLabel) : `<span class="muted">—</span>`}</td>
           <td><span class="chip ${isSeq ? "rna-st-sequenced" : "rna-st-hold"}">${isSeq ? "Sequenced" : "Unsequenced"}</span></td>
@@ -2158,7 +2156,8 @@
                           <span>Prepped Date</span><span class="th-sort-arrow">${sortArrow("prep_date")}</span>
                         </button>
                       </th>
-                      <th>QC Metrics</th>
+                      <th>qPCR (nM)</th>
+                      <th>TapeStation (%)</th>
                       <th>Pooling Date</th>
                       <th>Sequencing Depth</th>
                       <th>Status</th>
