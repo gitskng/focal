@@ -2152,6 +2152,17 @@
               const qpcr = lib.qpcr_nm != null ? Number(lib.qpcr_nm).toFixed(2) : "—";
               const tsPct = lib.ts4200_pct != null ? Number(lib.ts4200_pct).toFixed(1) : "—";
               const rds = fmtReads(lib.sequenced_reads);
+              const mapRds = fmtReads(lib.mapped_reads);
+              const mapPct =
+                lib.mapped_reads != null && lib.sequenced_reads > 0
+                  ? `${((Number(lib.mapped_reads) / Number(lib.sequenced_reads)) * 100).toFixed(1)}%`
+                  : "";
+              const mapTip =
+                lib.mapped_reads != null
+                  ? `${Number(lib.mapped_reads).toLocaleString()} mapped reads${mapPct ? ` (${mapPct})` : ""}`
+                  : "";
+              const txTxt =
+                lib.transcripts_detected != null ? Number(lib.transcripts_detected).toLocaleString() : "—";
               return `<tr data-proj-lib-id="${lib.id}" style="cursor:pointer">
                 <td><span class="comp-pill ${cCls}"><span class="comp-dot"></span>${esc(compLabel)}</span></td>
                 <td class="rna-sid">${esc(lib.sample_id)}</td>
@@ -2159,6 +2170,8 @@
                 <td class="rna-num muted">${esc(qpcr)}</td>
                 <td class="rna-num muted">${esc(tsPct)}</td>
                 <td class="rna-num">${lib.pooling_date ? esc(lib.pooling_date) : "—"}${rds ? ` <span class="muted">· ${esc(rds)}</span>` : ""}</td>
+                <td class="rna-num"${mapTip ? ` title="${esc(mapTip)}"` : ""}>${mapRds ? esc(mapRds) : `<span class="muted">—</span>`}</td>
+                <td class="rna-num">${lib.transcripts_detected != null ? esc(txTxt) : `<span class="muted">—</span>`}</td>
                 <td><span class="chip ${stMeta.cls}">${esc(stMeta.shortLabel)}</span></td>
                 <td>${
                   lib.in_analysis
@@ -2181,6 +2194,8 @@
                       <th>qPCR (nM)</th>
                       <th>TapeStation (%)</th>
                       <th>Pooling / Depth</th>
+                      <th>Mapped Reads</th>
+                      <th>Transcripts</th>
                       <th>Status</th>
                       <th>Usable</th>
                     </tr>
@@ -3387,6 +3402,8 @@
       qpcr_nm: "",
       pooling_date: "",
       sequenced_reads: "",
+      mapped_reads: "",
+      transcripts_detected: "",
       in_analysis: false,
       notes: "",
     };
@@ -3432,6 +3449,8 @@
           <label class="field">Microdissected Area (µm²) <input type="number" step="any" id="rl-area" value="${lib.area ?? ""}" /></label>
           <label class="field">Pooling / Run Date <input type="date" id="rl-pool" value="${esc(lib.pooling_date || "")}" /></label>
           <label class="field">Sequenced Reads <input type="number" id="rl-reads" value="${lib.sequenced_reads ?? ""}" placeholder="e.g. 8500000" /></label>
+          <label class="field">Mapped Reads <input type="number" id="rl-mapped" value="${lib.mapped_reads ?? ""}" placeholder="e.g. 5300000" /></label>
+          <label class="field">Transcripts Detected <input type="number" id="rl-tx" value="${lib.transcripts_detected ?? ""}" placeholder="e.g. 24500" /></label>
           <label class="field" style="justify-content:flex-end">
             <span style="display:inline-flex;align-items:center;gap:8px;min-height:36px;cursor:pointer">
               <input type="checkbox" id="rl-ana" ${lib.in_analysis ? "checked" : ""} />
@@ -3514,6 +3533,8 @@
             area: optVal("#rl-area"),
             pooling_date: root.querySelector("#rl-pool").value.trim(),
             sequenced_reads: optVal("#rl-reads"),
+            mapped_reads: optVal("#rl-mapped"),
+            transcripts_detected: optVal("#rl-tx"),
             in_analysis: root.querySelector("#rl-ana").checked,
             notes: root.querySelector("#rl-notes").value.trim(),
           };

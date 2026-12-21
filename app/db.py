@@ -264,6 +264,8 @@ CREATE TABLE IF NOT EXISTS rnaseq_libraries (
     qpcr_nm REAL,
     pooling_date TEXT NOT NULL DEFAULT '',
     sequenced_reads INTEGER,
+    mapped_reads INTEGER,
+    transcripts_detected INTEGER,
     in_analysis INTEGER NOT NULL DEFAULT 0,
     old_id TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
@@ -340,6 +342,14 @@ def init_db() -> None:
         bstat_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rnaseq_block_status)").fetchall()}
         if "dissection_queue_json" not in bstat_cols:
             conn.execute("ALTER TABLE rnaseq_block_status ADD COLUMN dissection_queue_json TEXT NOT NULL DEFAULT '{}'")
+
+        rlib_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rnaseq_libraries)").fetchall()}
+        for col_name, col_def in (
+            ("mapped_reads", "INTEGER"),
+            ("transcripts_detected", "INTEGER"),
+        ):
+            if col_name not in rlib_cols:
+                conn.execute(f"ALTER TABLE rnaseq_libraries ADD COLUMN {col_name} {col_def}")
 
         count = conn.execute("SELECT COUNT(*) FROM experiment_templates").fetchone()[0]
         if count == 0:
@@ -1015,8 +1025,9 @@ def upsert_rnaseq_library(fields: dict[str, Any]) -> dict[str, Any]:
                 block_id, block_year, compartment, status, prep_date,
                 protocol_version, batch_no, area, pcr_index, ts4200_pct,
                 fragment_bp, qpcr_nm, pooling_date, sequenced_reads,
+                mapped_reads, transcripts_detected,
                 in_analysis, old_id, notes, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(sample_id) DO UPDATE SET
                 project_slug=excluded.project_slug,
                 cohort=excluded.cohort,
@@ -1037,6 +1048,8 @@ def upsert_rnaseq_library(fields: dict[str, Any]) -> dict[str, Any]:
                 qpcr_nm=excluded.qpcr_nm,
                 pooling_date=excluded.pooling_date,
                 sequenced_reads=COALESCE(excluded.sequenced_reads, rnaseq_libraries.sequenced_reads),
+                mapped_reads=COALESCE(excluded.mapped_reads, rnaseq_libraries.mapped_reads),
+                transcripts_detected=COALESCE(excluded.transcripts_detected, rnaseq_libraries.transcripts_detected),
                 in_analysis=excluded.in_analysis,
                 old_id=CASE WHEN excluded.old_id != '' THEN excluded.old_id ELSE rnaseq_libraries.old_id END,
                 notes=CASE WHEN excluded.notes != '' THEN excluded.notes ELSE rnaseq_libraries.notes END,
@@ -1063,6 +1076,8 @@ def upsert_rnaseq_library(fields: dict[str, Any]) -> dict[str, Any]:
                 _clean_opt_float(fields.get("qpcr_nm")),
                 pooling_date,
                 _clean_opt_int(fields.get("sequenced_reads")),
+                _clean_opt_int(fields.get("mapped_reads")),
+                _clean_opt_int(fields.get("transcripts_detected")),
                 1 if fields.get("in_analysis") else 0,
                 str(fields.get("old_id") or "").strip(),
                 str(fields.get("notes") or "").strip(),
@@ -1126,7 +1141,7 @@ def update_rnaseq_library(lib_id: int, fields: dict[str, Any]) -> dict[str, Any]
                     updates[str_key] = "Prospective" if val.lower() == "prospective" else val.upper()
                 else:
                     updates[str_key] = val
-        for int_key in ("stt", "block_year", "sequenced_reads"):
+        for int_key in ("stt", "block_year", "sequenced_reads", "mapped_reads", "transcripts_detected"):
             if int_key in fields:
                 updates[int_key] = _clean_opt_int(fields[int_key])
         for flt_key in ("area", "ts4200_pct", "fragment_bp", "qpcr_nm"):

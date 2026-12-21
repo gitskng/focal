@@ -1125,6 +1125,7 @@ def sync_workspace_projects() -> list[dict[str, Any]]:
                     ),
                 )
     reconcile_np_clinical_blocks()
+    backfill_rnaseq_alignment_metrics()
     return list_projects(include_archived=True)
 
 
@@ -1478,6 +1479,196 @@ def parse_tabular_upload(data: bytes, filename: str = "") -> list[dict[str, str]
     first_line = text.splitlines()[0] if text.strip() else ""
     delim = "\t" if ("\t" in first_line and "," not in first_line) else ","
     return [dict(r) for r in csv.DictReader(io.StringIO(text), delimiter=delim)]
+
+
+def _discover_alignment_metrics() -> tuple[dict[str, int], dict[int, int], dict[str, int], dict[int, int], dict[str, int], dict[int, int]]:
+    reads_by_sid: dict[str, int] = {}
+    reads_by_stt: dict[int, int] = {}
+    mapped_by_sid: dict[str, int] = {}
+    mapped_by_stt: dict[int, int] = {}
+    tx_by_sid: dict[str, int] = {}
+    tx_by_stt: dict[int, int] = {}
+
+    def _rec(sid: str, stt_val: int | None, tot: int | None, mp: int | None, tx: int | None) -> None:
+        s = (sid or "").strip().strip('"')
+        stt_n = stt_val
+        if stt_n is None:
+            if s.isdigit():
+                stt_n = int(s)
+            elif len(s) >= 6 and s[:6].isdigit():
+                stt_n = int(s[:6])
+        if s:
+            if tot:
+                reads_by_sid.setdefault(s, tot)
+            if mp:
+                mapped_by_sid.setdefault(s, mp)
+            if tx:
+                tx_by_sid.setdefault(s, tx)
+        if stt_n is not None:
+            if tot:
+                reads_by_stt.setdefault(stt_n, tot)
+            if mp:
+                mapped_by_stt.setdefault(stt_n, mp)
+            if tx:
+                tx_by_stt.setdefault(stt_n, tx)
+
+    projects_dir = get_paths()["projects_dir"]
+
+    # 1. Project metadata CSVs (prefer curated per-project tables first)
+    if projects_dir.is_dir():
+        meta_relpaths = (
+            "Nasal_Polyp/2_bioinformatics/input/metadata_draft.csv",
+            "Unknown_Primary/input/discovery/metadata.csv",
+            "Sinonasal_Malignancies/2_bioinformatics/input/cohort/bulk/bulk_metadata.csv",
+            "Sinonasal_Malignancies/2_bioinformatics/input/cohort/lcm/lcm_metadata.csv",
+            "Sequencing_First/2_bioinformatics/input/NPC_Diagnostic/metadata.csv",
+            "Liposarcoma/2_lpsscore/data/NUS/blinded_metadata.csv",
+            "Liposarcoma/2_lpsscore/data/NUS/bulk_lcm_metadata.csv",
+            "Inverted_Papilloma/2_final_analysis/input/sample_metadata.csv",
+        )
+        ip_anon_to_stt: dict[str, int] = {}
+        for rel in meta_relpaths:
+            mf = projects_dir / rel
+            if not mf.is_file():
+                continue
+            _assert_not_restricted(mf)
+            try:
+                with mf.open("r", encoding="utf-8", errors="replace") as fh:
+                    for r in csv.DictReader(fh):
+                        sid = (
+                            r.get("library_id")
+                            or r.get("sample_id")
+                            or r.get("")
+                            or r.get("new_id")
+                            or ""
+                        ).strip()
+                        stt_v = _clean_opt_int(r.get("stt"))
+                        tot = _clean_opt_int(r.get("depth") or r.get("sequencing_depth") or r.get("total"))
+                        mp = _clean_opt_int(
+                            r.get("aligned_reads")
+                            or r.get("uniquely aligned")
+                            or r.get("uniquely_aligned_reads")
+                            or r.get("mapped_counts")
+                        )
+                        tx = _clean_opt_int(r.get("transcript_counts") or r.get("transcript_count"))
+                        _rec(sid, stt_v, tot, mp, tx)
+                        if r.get("new_id") and r.get("new_id") != sid:
+                            _rec(str(r.get("new_id")), stt_v, tot, mp, tx)
+                        anon = (r.get("anonymized_library_id") or "").strip()
+                        if anon and sid.isdigit():
+                            ip_anon_to_stt[anon] = int(sid)
+            except OSError:
+                pass
+
+        # Compute detected transcript count (>0 counts) for Inverted_Papilloma from IP_LCM_gene_counts.csv
+        ip_gc = projects_dir / "Inverted_Papilloma" / "2_final_analysis" / "input" / "IP_LCM_gene_counts.csv"
+        if ip_gc.is_file() and ip_anon_to_stt:
+            _assert_not_restricted(ip_gc)
+            try:
+                with ip_gc.open("r", encoding="utf-8", errors="replace") as fh:
+                    rdr = csv.reader(fh)
+                    hdr = [c.strip().strip('"') for c in next(rdr, [])]
+                    col_stts = [(idx, ip_anon_to_stt[c]) for idx, c in enumerate(hdr) if idx > 0 and c in ip_anon_to_stt]
+                    counts = {stt_n: 0 for _, stt_n in col_stts}
+                    for row in rdr:
+                        for idx, stt_n in col_stts:
+                            if idx < len(row) and row[idx] not in ("0", "", "0.0"):
+                                counts[stt_n] += 1
+                    for stt_n, cnt in counts.items():
+                        if cnt > 0:
+                            tx_by_stt.setdefault(stt_n, cnt)
+            except OSError:
+                pass
+
+    # 2. External sequencing alignment output directories (user_kv alignment_dirs / FOCAL_ALIGNMENT_DIRS)
+    align_roots: list[Path] = []
+    env_adirs = os.environ.get("FOCAL_ALIGNMENT_DIRS", "").strip()
+    if env_adirs:
+        for p in env_adirs.split(os.pathsep):
+            if p.strip():
+                align_roots.append(Path(p.strip()))
+    try:
+        with connect() as conn:
+            arow = conn.execute("SELECT value FROM user_kv WHERE key = 'alignment_dirs'").fetchone()
+            if arow and arow["value"]:
+                parsed = json.loads(arow["value"])
+                if isinstance(parsed, list):
+                    for p in parsed:
+                        if str(p).strip():
+                            align_roots.append(Path(str(p).strip()))
+    except Exception:
+        pass
+
+    for aroot in align_roots:
+        if not aroot.is_dir():
+            continue
+        meta_files: list[Path] = []
+        for pat in ("*_alignment_meta.csv", "*/*_alignment_meta.csv", "*/*/*_alignment_meta.csv"):
+            meta_files.extend(sorted(aroot.glob(pat)))
+        seen_mf: set[Path] = set()
+        for mf in meta_files:
+            if mf in seen_mf or not mf.is_file():
+                continue
+            seen_mf.add(mf)
+            _assert_not_restricted(mf)
+            try:
+                with mf.open("r", encoding="utf-8", errors="replace") as mfh:
+                    for r in csv.DictReader(mfh):
+                        sid = (r.get("") or r.get("sample_id") or r.get("library_id") or "").strip().strip('"')
+                        if not sid:
+                            continue
+                        tot = _clean_opt_int(r.get("total") or r.get("depth"))
+                        mp = _clean_opt_int(
+                            r.get("uniquely aligned")
+                            or r.get("uniquely_aligned_reads")
+                            or r.get("aligned_reads")
+                            or r.get("mapped_counts")
+                        )
+                        tx = _clean_opt_int(r.get("transcript_counts") or r.get("transcript_count"))
+                        _rec(sid, None, tot, mp, tx)
+            except OSError:
+                pass
+
+    return reads_by_sid, reads_by_stt, mapped_by_sid, mapped_by_stt, tx_by_sid, tx_by_stt
+
+
+def backfill_rnaseq_alignment_metrics() -> int:
+    reads_sid, reads_stt, map_sid, map_stt, tx_sid, tx_stt = _discover_alignment_metrics()
+    if not (reads_sid or reads_stt or map_sid or map_stt or tx_sid or tx_stt):
+        return 0
+    ts = now_iso()
+    updated = 0
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT id, sample_id, stt, status, sequenced_reads, mapped_reads, transcripts_detected FROM rnaseq_libraries"
+        ).fetchall()
+        for r in rows:
+            sid = r["sample_id"]
+            stt = r["stt"]
+            new_seq = r["sequenced_reads"]
+            if new_seq is None and r["status"] == "sequenced":
+                new_seq = reads_sid.get(sid) or (reads_stt.get(stt) if stt is not None else None)
+            new_map = r["mapped_reads"]
+            if new_map is None:
+                new_map = map_sid.get(sid) or (map_stt.get(stt) if stt is not None else None)
+            new_tx = r["transcripts_detected"]
+            if new_tx is None:
+                new_tx = tx_sid.get(sid) or (tx_stt.get(stt) if stt is not None else None)
+            if (
+                new_seq != r["sequenced_reads"]
+                or new_map != r["mapped_reads"]
+                or new_tx != r["transcripts_detected"]
+            ):
+                conn.execute(
+                    """
+                    UPDATE rnaseq_libraries
+                    SET sequenced_reads = ?, mapped_reads = ?, transcripts_detected = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_seq, new_map, new_tx, ts, r["id"]),
+                )
+                updated += 1
+    return updated
 
 
 def _discover_rnaseq_enrichment() -> tuple[dict[str, int], dict[int, int], dict[str, set[str]], dict[str, set[int]]]:
@@ -2132,6 +2323,7 @@ def import_rnaseq_data(
                 )
 
     reconcile_np_clinical_blocks()
+    backfill_rnaseq_alignment_metrics()
 
     return {
         "libraries_upserted": upserted,
@@ -2187,6 +2379,8 @@ def export_rnaseq_csv(
             "qpcr_nm",
             "pooling_date",
             "sequenced_reads",
+            "mapped_reads",
+            "transcripts_detected",
             "in_analysis",
             "old_id",
             "notes",
@@ -2215,6 +2409,8 @@ def export_rnaseq_csv(
                 round(lib["qpcr_nm"], 3) if lib["qpcr_nm"] is not None else "",
                 lib["pooling_date"],
                 lib["sequenced_reads"] if lib["sequenced_reads"] is not None else "",
+                lib.get("mapped_reads") if lib.get("mapped_reads") is not None else "",
+                lib.get("transcripts_detected") if lib.get("transcripts_detected") is not None else "",
                 1 if lib["in_analysis"] else 0,
                 lib["old_id"],
                 lib["notes"],

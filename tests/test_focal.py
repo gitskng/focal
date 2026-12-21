@@ -441,7 +441,7 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env, monkeypatc
     align_out.mkdir(parents=True)
     (align_out / "20261221_gene_counts.csv").write_text(",260531_CPB001_CT1\nACTB,1200\n", encoding="utf-8")
     (align_out / "20261221_alignment_meta.csv").write_text(
-        ',total,transcript_counts,mappability\n260531_CPB001_CT1,9019383,27331,64.47\n',
+        ',total,uniquely aligned,transcript_counts,mappability\n260531_CPB001_CT1,9019383,5814905,27331,64.47\n',
         encoding="utf-8",
     )
     monkeypatch.setenv("FOCAL_ALIGNMENT_DIRS", str(tmp_path / "pool_out"))
@@ -551,6 +551,8 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env, monkeypatc
     assert np_sum["patients"][1]["compartment_map"]["BULK"]["prepared"] == 1
     assert np_sum["patients"][2]["compartment_map"]["BULK"]["in_analysis"] == 1
     assert np_sum["patients"][2]["libraries"][0]["sequenced_reads"] == 9019383
+    assert np_sum["patients"][2]["libraries"][0]["mapped_reads"] == 5814905
+    assert np_sum["patients"][2]["libraries"][0]["transcripts_detected"] == 27331
     ip_bulk = client.get("/api/rnaseq?lib_type=BULK&project_slug=Inverted_Papilloma").json()
     assert [lib["block_id"] for lib in ip_bulk["libraries"]] == ["BLK_99"]
 
