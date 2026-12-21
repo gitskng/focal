@@ -2151,7 +2151,6 @@
               const cCls = compartmentColorClass(compLabel);
               const qpcr = lib.qpcr_nm != null ? Number(lib.qpcr_nm).toFixed(2) : "—";
               const tsPct = lib.ts4200_pct != null ? Number(lib.ts4200_pct).toFixed(1) : "—";
-              const rds = fmtReads(lib.sequenced_reads);
               const mapRds = fmtReads(lib.mapped_reads);
               const mapPct =
                 lib.mapped_reads != null && lib.sequenced_reads > 0
@@ -2168,10 +2167,15 @@
                 <td class="rna-sid">${esc(lib.sample_id)}</td>
                 <td class="rna-num muted">${esc(qpcr)}</td>
                 <td class="rna-num muted">${esc(tsPct)}</td>
-                <td class="rna-num">${lib.pooling_date ? esc(lib.pooling_date) : "—"}${rds ? ` <span class="muted">· ${esc(rds)}</span>` : ""}</td>
+                <td class="rna-num muted">${lib.pooling_date ? esc(lib.pooling_date) : "—"}</td>
                 <td class="rna-num"${mapTip ? ` title="${esc(mapTip)}"` : ""}>${mapRds ? esc(mapRds) : `<span class="muted">—</span>`}</td>
                 <td class="rna-num">${lib.transcripts_detected != null ? esc(txTxt) : `<span class="muted">—</span>`}</td>
                 <td><span class="chip ${stMeta.cls}">${esc(stMeta.shortLabel)}</span></td>
+                <td>${
+                  lib.in_analysis
+                    ? `<span class="chip mint">Yes</span>`
+                    : `<span class="muted">${lib.status === "sequenced" ? "No" : "—"}</span>`
+                }</td>
               </tr>`;
             })
             .join("");
@@ -2186,10 +2190,11 @@
                       <th>Sample ID</th>
                       <th>qPCR (nM)</th>
                       <th>TapeStation (%)</th>
-                      <th>Pooling / Depth</th>
+                      <th>Pooling Date</th>
                       <th>Mapped Reads</th>
                       <th>Transcripts</th>
                       <th>Status</th>
+                      <th>Used in Analysis</th>
                     </tr>
                   </thead>
                   <tbody>${subRows}</tbody>
