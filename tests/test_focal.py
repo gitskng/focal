@@ -444,11 +444,20 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
         [
             [("str", "sample_id"), ("str", "group")],
             [("str", "BLK_2"), ("str", "AP")],
+            [("str", "BLK_10"), ("str", "IP")],
+            [("str", "BLK_99"), ("str", "NP")],
+        ]
+    )
+    (np_clin_dir / "Deidentified_NP_Clinical Info.xlsx").write_bytes(clin_xlsx)
+    # Confirmed Histology Finding.xlsx overrides Deidentified_NP_Clinical Info.xlsx discrepancies
+    histo_xlsx = _build_minimal_xlsx(
+        [
+            [("str", "Decoded ID"), ("str", "NP/IP/AP")],
             [("str", "BLK_10"), ("str", "NP")],
             [("str", "BLK_99"), ("str", "IP")],
         ]
     )
-    (np_clin_dir / "Deidentified_NP_Clinical Info.xlsx").write_bytes(clin_xlsx)
+    (np_clin_dir / "Histology Finding.xlsx").write_bytes(histo_xlsx)
     client.post("/api/projects/sync")
 
     headers = [

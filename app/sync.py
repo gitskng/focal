@@ -1616,20 +1616,30 @@ def _load_np_clinical_groups(projects_dir: Path) -> dict[str, str]:
     clin_dir = projects_dir / "Nasal_Polyp" / "2_bioinformatics" / "input" / "clinical"
     if not clin_dir.is_dir():
         return {}
-    target = clin_dir / "Deidentified_NP_Clinical Info.xlsx"
-    if not target.is_file():
-        return {}
-    _assert_not_restricted(target)
-    try:
-        rows = parse_xlsx_bytes(target.read_bytes())
-    except Exception:
-        return {}
     out: dict[str, str] = {}
-    for r in rows:
-        sid = (r.get("sample_id") or r.get("block_id") or "").strip()
-        grp = (r.get("group") or "").strip().upper()
-        if sid and grp:
-            out[sid] = grp
+    target = clin_dir / "Deidentified_NP_Clinical Info.xlsx"
+    if target.is_file():
+        _assert_not_restricted(target)
+        try:
+            for r in parse_xlsx_bytes(target.read_bytes()):
+                sid = (r.get("sample_id") or r.get("block_id") or "").strip()
+                grp = (r.get("group") or "").strip().upper()
+                if sid and grp:
+                    out[sid] = grp
+        except Exception:
+            pass
+    # Histology Finding.xlsx holds the confirmed pathology group calls (overrides clinical sheet discrepancies)
+    histo = clin_dir / "Histology Finding.xlsx"
+    if histo.is_file():
+        _assert_not_restricted(histo)
+        try:
+            for r in parse_xlsx_bytes(histo.read_bytes()):
+                sid = (r.get("Decoded ID") or r.get("sample_id") or r.get("block_id") or "").strip()
+                grp = (r.get("NP/IP/AP") or r.get("group") or "").strip().upper()
+                if sid and grp:
+                    out[sid] = grp
+        except Exception:
+            pass
     return out
 
 
@@ -1714,6 +1724,29 @@ def reconcile_np_clinical_blocks() -> dict[str, int]:
             else:
                 conn.execute("DELETE FROM rnaseq_libraries WHERE id = ?", (lid,))
                 removed_other += 1
+
+        # Restore any confirmed histology NP/AP blocks that were previously moved to Inverted_Papilloma
+        if clin_groups and "Inverted_Papilloma" in existing_slugs:
+            ip_rows = conn.execute(
+                "SELECT id, sample_id, stt, block_id, compartment FROM rnaseq_libraries WHERE project_slug = 'Inverted_Papilloma'"
+            ).fetchall()
+            for r in ip_rows:
+                bid = (r["block_id"] or "").strip()
+                comp = (r["compartment"] or "").strip().upper()
+                grp = clin_groups.get(bid, "")
+                if grp in ("NP", "AP") and comp not in ("PAPILLOMA", "HYPERPLASTIC"):
+                    sid = r["sample_id"]
+                    stt = r["stt"]
+                    in_np_ana = (
+                        1
+                        if (sid in ana_sids.get("Nasal_Polyp", set()) or (stt is not None and stt in ana_stts.get("Nasal_Polyp", set())))
+                        else 0
+                    )
+                    conn.execute(
+                        "UPDATE rnaseq_libraries SET project_slug = 'Nasal_Polyp', cohort = ?, in_analysis = ?, updated_at = ? WHERE id = ?",
+                        (grp, in_np_ana, ts, r["id"]),
+                    )
+                    tagged_np_ap += 1
 
         # Normalize Nasal_Polyp stromal compartment label (IMMUNE -> STROMAL)
         conn.execute(
