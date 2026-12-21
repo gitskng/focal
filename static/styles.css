@@ -305,6 +305,113 @@ code {
   font-weight: 600;
 }
 
+.side-widgets {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px 2px 0;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+
+.side-widget {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.side-widget-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 9px;
+}
+
+.side-memo-status {
+  font-size: 10.5px;
+  color: var(--green);
+  font-weight: 550;
+}
+
+.side-memo {
+  width: 100%;
+  resize: vertical;
+  min-height: 78px;
+  max-height: 190px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: var(--paper);
+  color: var(--fg);
+  font-size: 12.3px;
+  line-height: 1.45;
+  box-shadow: var(--shadow);
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+
+.side-memo::placeholder {
+  color: var(--mute);
+  opacity: 0.75;
+}
+
+.side-memo:focus {
+  border-color: var(--primary);
+  outline: 2px solid var(--ring);
+  outline-offset: 0;
+}
+
+.side-pin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.side-pin-btn {
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 8px;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.side-pin-btn .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+
+.side-timer-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  padding: 0 4px;
+}
+
+.side-timer-pill {
+  justify-content: center;
+  padding: 5px 0;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  background: var(--paper);
+  font-size: 11.8px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--shadow);
+}
+
+.side-timer-pill:hover {
+  border-color: var(--ring);
+  color: var(--accent);
+  background: var(--tint);
+}
+
+.pin-star-btn.is-pinned .icon {
+  fill: var(--amber);
+  color: var(--amber);
+}
+
 .side-bottom {
   margin-top: auto;
   padding: 11px 8px 0;
@@ -729,9 +836,17 @@ code {
 .chip.purple, .st-hold { background: var(--purple-tint); color: var(--purple); }
 .st-need { background: var(--field); color: var(--text); }
 
-/* macOS / iOS Vibrancy Glass Project Modules */
+/* macOS / iOS Vibrancy Glass Project Modules (2 rows x 4 columns full-canvas grid) */
+.container.projects-fill {
+  max-width: 1460px;
+  min-height: calc(100vh - 60px);
+}
+
 .proj-glass-stage {
   position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
   padding: 6px 2px;
   isolation: isolate;
 }
@@ -739,58 +854,75 @@ code {
 .proj-glass-stage::before {
   content: "";
   position: absolute;
-  inset: -14px -18px;
+  inset: -16px -20px;
   z-index: -1;
-  border-radius: 28px;
+  border-radius: 30px;
   background:
-    radial-gradient(360px 200px at 14% 18%, rgba(56, 178, 255, 0.14), transparent 72%),
-    radial-gradient(340px 220px at 86% 24%, rgba(139, 92, 246, 0.11), transparent 72%),
-    radial-gradient(380px 220px at 52% 88%, rgba(16, 185, 129, 0.10), transparent 74%);
+    radial-gradient(460px 260px at 14% 20%, rgba(56, 178, 255, 0.16), transparent 72%),
+    radial-gradient(440px 280px at 86% 22%, rgba(139, 92, 246, 0.13), transparent 72%),
+    radial-gradient(480px 280px at 50% 86%, rgba(16, 185, 129, 0.11), transparent 74%);
   pointer-events: none;
 }
 
 :root.dark .proj-glass-stage::before {
   background:
-    radial-gradient(380px 210px at 14% 18%, rgba(10, 132, 255, 0.18), transparent 72%),
-    radial-gradient(350px 230px at 86% 24%, rgba(168, 85, 247, 0.15), transparent 72%),
-    radial-gradient(390px 220px at 52% 88%, rgba(52, 211, 153, 0.12), transparent 74%);
+    radial-gradient(480px 260px at 14% 20%, rgba(10, 132, 255, 0.20), transparent 72%),
+    radial-gradient(450px 280px at 86% 22%, rgba(168, 85, 247, 0.16), transparent 72%),
+    radial-gradient(500px 280px at 50% 86%, rgba(52, 211, 153, 0.13), transparent 74%);
 }
 
 .proj-glass-grid {
+  flex: 1;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-rows: minmax(220px, 1fr);
+  gap: 20px;
+}
+
+@media (max-width: 1120px) {
+  .proj-glass-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: minmax(190px, 1fr);
+  }
+}
+
+@media (max-width: 600px) {
+  .proj-glass-grid {
+    grid-template-columns: 1fr;
+    grid-auto-rows: auto;
+  }
 }
 
 .proj-glass-card {
   position: relative;
   width: 100%;
+  height: 100%;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   justify-content: space-between;
-  gap: 18px;
-  padding: 18px 18px 16px;
-  border-radius: 20px;
-  background: linear-gradient(145deg, rgba(255, 255, 255, 0.78), rgba(255, 255, 255, 0.48));
-  backdrop-filter: blur(22px) saturate(180%);
-  -webkit-backdrop-filter: blur(22px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.78);
+  gap: 22px;
+  padding: 24px 22px 22px;
+  border-radius: 24px;
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.80), rgba(255, 255, 255, 0.48));
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.82);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.92),
-    0 10px 28px -14px rgba(20, 35, 70, 0.16),
-    0 1px 3px rgba(20, 35, 70, 0.06);
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 12px 32px -14px rgba(20, 35, 70, 0.16),
+    0 2px 6px rgba(20, 35, 70, 0.05);
   transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 0.18s ease, border-color 0.18s ease, background 0.18s ease;
 }
 
 .proj-glass-card:hover {
-  transform: translateY(-2px);
-  background: linear-gradient(145deg, rgba(255, 255, 255, 0.88), rgba(255, 255, 255, 0.60));
-  border-color: rgba(120, 181, 250, 0.75);
+  transform: translateY(-3px);
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.90), rgba(255, 255, 255, 0.62));
+  border-color: rgba(120, 181, 250, 0.8);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.98),
-    0 16px 34px -14px rgba(0, 104, 216, 0.20),
-    0 2px 6px rgba(20, 35, 70, 0.07);
+    0 18px 38px -14px rgba(0, 104, 216, 0.22),
+    0 3px 8px rgba(20, 35, 70, 0.07);
 }
 
 .proj-glass-card:active {
@@ -798,77 +930,81 @@ code {
 }
 
 :root.dark .proj-glass-card {
-  background: linear-gradient(145deg, rgba(50, 52, 60, 0.68), rgba(32, 33, 39, 0.48));
-  border-color: rgba(255, 255, 255, 0.12);
+  background: linear-gradient(145deg, rgba(52, 54, 64, 0.70), rgba(32, 33, 40, 0.48));
+  border-color: rgba(255, 255, 255, 0.13);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    0 12px 30px -12px rgba(0, 0, 0, 0.50),
-    0 1px 3px rgba(0, 0, 0, 0.28);
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 14px 34px -12px rgba(0, 0, 0, 0.52),
+    0 2px 6px rgba(0, 0, 0, 0.28);
 }
 
 :root.dark .proj-glass-card:hover {
-  background: linear-gradient(145deg, rgba(60, 63, 73, 0.78), rgba(38, 40, 48, 0.58));
-  border-color: rgba(105, 178, 255, 0.42);
+  background: linear-gradient(145deg, rgba(62, 65, 76, 0.80), rgba(38, 40, 49, 0.58));
+  border-color: rgba(105, 178, 255, 0.45);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.20),
-    0 16px 36px -12px rgba(0, 0, 0, 0.62);
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 18px 40px -12px rgba(0, 0, 0, 0.65);
 }
 
 .proj-glass-top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
 }
 
 .proj-glass-icon {
-  width: 42px;
-  height: 42px;
-  border-radius: 12px;
+  width: 74px;
+  height: 74px;
+  border-radius: 20px;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(234, 244, 255, 0.72);
-  border: 1px solid rgba(255, 255, 255, 0.8);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  background: linear-gradient(145deg, rgba(234, 245, 255, 0.86), rgba(214, 236, 255, 0.54));
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    0 6px 16px -8px rgba(0, 104, 216, 0.22);
 }
 
 :root.dark .proj-glass-icon {
-  background: rgba(25, 55, 90, 0.48);
-  border-color: rgba(255, 255, 255, 0.10);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  background: linear-gradient(145deg, rgba(30, 64, 106, 0.56), rgba(20, 44, 76, 0.38));
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 6px 16px -8px rgba(0, 0, 0, 0.45);
 }
 
 .proj-glass-icon .art {
-  width: 28px;
-  height: 28px;
+  width: 50px;
+  height: 50px;
 }
 
 .proj-glass-chev {
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
   color: var(--mute);
   opacity: 0.65;
   transition: transform 0.16s ease, opacity 0.16s ease;
 }
 
 .proj-glass-card:hover .proj-glass-chev {
-  transform: translateX(2px);
+  transform: translateX(3px);
   opacity: 1;
   color: var(--accent);
 }
 
 .proj-glass-title {
-  font-size: 16px;
-  font-weight: 640;
-  letter-spacing: -0.02em;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.022em;
   color: var(--fg);
-  line-height: 1.28;
+  line-height: 1.25;
 }
 
 .proj-glass-sub {
-  margin-top: 4px;
-  font-size: 12.2px;
+  margin-top: 6px;
+  font-size: 12.8px;
   color: var(--mute);
   font-variant-numeric: tabular-nums;
 }
@@ -1755,6 +1891,37 @@ button.comp-pill.selected {
   background: var(--sidebar);
   letter-spacing: 0.02em;
   white-space: nowrap;
+}
+
+.th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: -4px -7px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mute);
+  letter-spacing: 0.02em;
+}
+
+.th-sort-btn:hover {
+  color: var(--fg);
+  background: var(--hover);
+}
+
+.th-sort-btn.is-sorted {
+  color: var(--accent);
+}
+
+.th-sort-arrow {
+  font-size: 11px;
+  opacity: 0.55;
+}
+
+.th-sort-btn.is-sorted .th-sort-arrow {
+  opacity: 1;
 }
 
 .rna-table tbody tr {

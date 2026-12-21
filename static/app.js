@@ -74,6 +74,7 @@
     return String(Math.round(v));
   }
   const QUICK_CYCLE = ["need", "queued", "dissected", "qc_passed", "sequenced"];
+  const NATURAL_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
   const EVENT_CAT_META = {
     event: { label: "Event", chip: "rose" },
     leave: { label: "Leave / Out", chip: "rose" },
@@ -118,7 +119,14 @@
     rnaCohort: "",
     rnaStatus: "",          // "" | sequenced | unsequenced
     rnaComp: "",
+    rnaSortCol: "",         // "" | "sample_id" | "prep_date"
+    rnaSortDir: "asc",      // "asc" | "desc"
     rnaShowAll: false,
+    sidebarPrefs: {
+      scratchpad: "",
+      pinned_protocols: [],
+      pins_customized: false,
+    },
     rnaseq: {
       libraries: [],
       total_matching: 0,
@@ -410,6 +418,9 @@
     state.allTasks = allTasks;
     state.events = events;
     state.protocols = protocols;
+    if (briefing.sidebar_prefs) {
+      state.sidebarPrefs = briefing.sidebar_prefs;
+    }
 
     await loadRnaseq();
     if (state.subProject) {
@@ -501,6 +512,28 @@
     });
   }
 
+  function effectivePinnedSlugs() {
+    const sp = state.sidebarPrefs || {};
+    if (sp.pins_customized) {
+      const valid = new Set(state.protocols.map((p) => p.slug));
+      return (sp.pinned_protocols || []).filter((s) => valid.has(s));
+    }
+    return state.protocols.slice(0, 3).map((p) => p.slug);
+  }
+
+  async function togglePinnedProtocol(slug) {
+    const cur = new Set(effectivePinnedSlugs());
+    if (cur.has(slug)) cur.delete(slug);
+    else cur.add(slug);
+    const updated = await api("/api/sidebar-prefs", {
+      method: "PUT",
+      body: { pinned_protocols: Array.from(cur) },
+    });
+    state.sidebarPrefs = updated;
+    renderChrome();
+    if (state.view === "protocols" && !state.subProtocol) renderCanvas();
+  }
+
   function renderChrome() {
     const b = state.briefing;
     if (!b) return;
@@ -526,6 +559,32 @@
       btn.setAttribute("aria-current", active ? "true" : "false");
     });
     $$(".mob-tab").forEach((btn) => btn.classList.toggle("active", btn.dataset.nav === state.view));
+
+    // Synced Lab Memo (update textarea only when user is not actively typing in it)
+    const memoEl = $("#side-memo");
+    if (memoEl && document.activeElement !== memoEl) {
+      memoEl.value = state.sidebarPrefs?.scratchpad || "";
+    }
+
+    // Sidebar Pinned SOPs
+    const pinWrap = $("#side-pinned-sops");
+    if (pinWrap) {
+      const pinnedSlugs = effectivePinnedSlugs();
+      const pinnedItems = pinnedSlugs
+        .map((s) => state.protocols.find((p) => p.slug === s))
+        .filter(Boolean);
+      pinWrap.innerHTML = pinnedItems.length
+        ? pinnedItems
+            .map(
+              (p) => `
+            <button type="button" class="side-pin-btn" data-open-pin-sop="${esc(p.slug)}" title="${esc(p.title)}">
+              <svg class="icon"><use href="#i-book" /></svg>
+              <span class="truncate">${esc(p.title)}</span>
+            </button>`
+            )
+            .join("")
+        : `<div class="muted" style="font-size:11.5px;padding:2px 9px">Click ★ in Protocols to pin SOPs</div>`;
+    }
 
     // Top bar breadcrumb & primary contextual button
     const crumb = $("#bar-crumb");
@@ -574,11 +633,14 @@
   function renderCanvas() {
     const canvas = $("#canvas");
     if (!state.briefing) return;
+    const isProjectsGrid = state.view === "projects" && !state.subProject;
     const isWide =
+      isProjectsGrid ||
       state.view === "lcm" ||
       (state.view === "projects" && state.subProject && (state.projectTab === "reports" || state.projectTab === "lcm")) ||
       (state.view === "protocols" && state.subProtocol?.format === "html");
     canvas.classList.toggle("wide", Boolean(isWide));
+    canvas.classList.toggle("projects-fill", Boolean(isProjectsGrid));
 
     if (state.view === "today") renderToday(canvas);
     else if (state.view === "experiments") renderExperiments(canvas);
@@ -2013,9 +2075,35 @@
         : Math.max(0, madeCount - seqCount);
     const seqPct = madeCount > 0 ? `${Math.round((seqCount / madeCount) * 100)}%` : "0%";
 
-    const rowCap = !state.rnaShowAll ? 500 : libraries.length;
-    const shownLibs = libraries.slice(0, rowCap);
-    const hiddenCount = libraries.length - shownLibs.length;
+    const sortCol = state.rnaSortCol;
+    const sortDir = state.rnaSortDir || "asc";
+    let sortedLibs = libraries;
+    if (sortCol === "sample_id") {
+      const mul = sortDir === "desc" ? -1 : 1;
+      sortedLibs = [...libraries].sort(
+        (a, b) => mul * NATURAL_COLLATOR.compare(a.sample_id || "", b.sample_id || "")
+      );
+    } else if (sortCol === "prep_date") {
+      const mul = sortDir === "desc" ? -1 : 1;
+      sortedLibs = [...libraries].sort((a, b) => {
+        const ap = a.prep_date || "";
+        const bp = b.prep_date || "";
+        if (!ap && !bp) return NATURAL_COLLATOR.compare(a.sample_id || "", b.sample_id || "");
+        if (!ap) return 1;
+        if (!bp) return -1;
+        const cmp = ap.localeCompare(bp);
+        return cmp !== 0
+          ? mul * cmp
+          : NATURAL_COLLATOR.compare(a.sample_id || "", b.sample_id || "");
+      });
+    }
+
+    const rowCap = !state.rnaShowAll ? 500 : sortedLibs.length;
+    const shownLibs = sortedLibs.slice(0, rowCap);
+    const hiddenCount = sortedLibs.length - shownLibs.length;
+
+    const sortArrow = (col) =>
+      sortCol === col ? (sortDir === "asc" ? "&#8593;" : "&#8595;") : "&#8597;";
 
     const rowsHtml = shownLibs
       .map((lib) => {
@@ -2116,8 +2204,16 @@
                 <table class="rna-table">
                   <thead>
                     <tr>
-                      <th>Sample ID</th>
-                      <th>Prepped Date</th>
+                      <th>
+                        <button type="button" class="th-sort-btn ${sortCol === "sample_id" ? "is-sorted" : ""}" data-rna-sort="sample_id" title="Toggle Sample ID ascending / descending">
+                          <span>Sample ID</span><span class="th-sort-arrow">${sortArrow("sample_id")}</span>
+                        </button>
+                      </th>
+                      <th>
+                        <button type="button" class="th-sort-btn ${sortCol === "prep_date" ? "is-sorted" : ""}" data-rna-sort="prep_date" title="Toggle Prepped Date ascending / descending">
+                          <span>Prepped Date</span><span class="th-sort-arrow">${sortArrow("prep_date")}</span>
+                        </button>
+                      </th>
                       <th>QC Metrics</th>
                       <th>Pooling Date</th>
                       <th>Sequencing Depth</th>
@@ -2169,6 +2265,19 @@
       })
     );
 
+    root.querySelectorAll("[data-rna-sort]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const col = btn.dataset.rnaSort;
+        if (state.rnaSortCol === col) {
+          state.rnaSortDir = state.rnaSortDir === "asc" ? "desc" : "asc";
+        } else {
+          state.rnaSortCol = col;
+          state.rnaSortDir = col === "prep_date" ? "desc" : "asc";
+        }
+        renderCanvas();
+      })
+    );
+
     root.querySelector("#btn-rna-show-all")?.addEventListener("click", () => {
       state.rnaShowAll = true;
       renderCanvas();
@@ -2215,6 +2324,7 @@
     const list = state.protocols.filter(
       (p) => !q || `${p.title} ${p.category} ${(p.tags || []).join(" ")}`.toLowerCase().includes(q)
     );
+    const pinnedSet = new Set(effectivePinnedSlugs());
 
     canvas.innerHTML = `
       <div class="page-hdr">
@@ -2229,24 +2339,33 @@
           ? `<div class="empty"><strong>No matching protocols</strong>Create a Markdown SOP with the button in the top bar.</div>`
           : `<div class="list-rows">
               ${list
-                .map(
-                  (p) => `
+                .map((p) => {
+                  const isPinned = pinnedSet.has(p.slug);
+                  return `
                 <div class="list-row" style="cursor:pointer" data-open-sop="${esc(p.slug)}">
                   <svg class="icon" style="width:22px;height:22px;color:var(--accent)"><use href="#i-book" /></svg>
                   <div class="row-main">
                     <div class="row-title">${esc(p.title)}</div>
                     <div class="row-sub">${esc(p.category)}  ·  v${esc(p.version)}  ·  ${p.step_count} steps${p.calculator_count ? `  ·  ${p.calculator_count} master mix` : ""}</div>
                   </div>
-                  <div class="row-actions">
+                  <div class="row-actions" style="${isPinned ? "opacity:1" : ""}">
+                    <button type="button" class="mini-btn pin-star-btn ${isPinned ? "is-pinned" : ""}" data-pin-sop="${esc(p.slug)}" title="${isPinned ? "Unpin from sidebar" : "Pin to sidebar"}"><svg class="icon"><use href="#i-star" /></svg></button>
                     <button type="button" class="mini-btn" data-del-sop="${esc(p.slug)}" title="Remove protocol"><svg class="icon"><use href="#i-trash" /></svg></button>
                   </div>
                   <svg class="icon" style="color:var(--mute)"><use href="#i-chevron" /></svg>
-                </div>`
-                )
+                </div>`;
+                })
                 .join("")}
             </div>`
       }
     `;
+
+    canvas.querySelectorAll("[data-pin-sop]").forEach((btn) =>
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        togglePinnedProtocol(btn.dataset.pinSop);
+      })
+    );
 
     canvas.querySelectorAll("[data-del-sop]").forEach((btn) =>
       btn.addEventListener("click", (e) => {
@@ -3442,6 +3561,21 @@
         navigate("projects", { subProject: projBtn.dataset.openProj });
         return;
       }
+      const pinSopBtn = e.target.closest("[data-open-pin-sop]");
+      if (pinSopBtn) {
+        $("#shell").classList.remove("drawer-open");
+        loadProtocolDetail(pinSopBtn.dataset.openPinSop, true);
+        return;
+      }
+      const qTimerBtn = e.target.closest("[data-qtimer]");
+      if (qTimerBtn) {
+        const sec = Number(qTimerBtn.dataset.qtimer || 0);
+        if (sec > 0) {
+          const lbl = sec >= 3600 ? `${sec / 3600}h timer` : `${Math.round(sec / 60)}m timer`;
+          startTimer(lbl, sec);
+        }
+        return;
+      }
       const tmBtn = e.target.closest("[data-tid]");
       if (tmBtn && tmBtn.classList.contains("timer-pill")) {
         const t = state.timers.find((x) => x.id === tmBtn.dataset.tid);
@@ -3508,6 +3642,30 @@
     $("#btn-ics-open").addEventListener("click", openIcsSheet);
     $("#btn-account-open").addEventListener("click", openAccountSheet);
     $("#btn-update-open").addEventListener("click", openUpdateSheet);
+
+    // Synced Sidebar Lab Memo auto-save
+    let memoDeb = null;
+    let memoFade = null;
+    const saveMemoNow = async (val) => {
+      if ((state.sidebarPrefs?.scratchpad || "") === val) return;
+      state.sidebarPrefs.scratchpad = val;
+      await api("/api/sidebar-prefs", { method: "PUT", body: { scratchpad: val } });
+      const st = $("#memo-status");
+      if (st) {
+        st.textContent = "Saved";
+        clearTimeout(memoFade);
+        memoFade = setTimeout(() => (st.textContent = ""), 1400);
+      }
+    };
+    const memoEl = $("#side-memo");
+    memoEl?.addEventListener("input", () => {
+      clearTimeout(memoDeb);
+      memoDeb = setTimeout(() => saveMemoNow(memoEl.value), 450);
+    });
+    memoEl?.addEventListener("blur", () => {
+      clearTimeout(memoDeb);
+      saveMemoNow(memoEl.value);
+    });
 
     $("#auth-form").addEventListener("submit", async (e) => {
       e.preventDefault();

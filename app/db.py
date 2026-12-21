@@ -284,6 +284,12 @@ CREATE TABLE IF NOT EXISTS rnaseq_block_status (
 );
 
 CREATE INDEX IF NOT EXISTS idx_rnaseq_block_status_proj ON rnaseq_block_status(project_slug);
+
+CREATE TABLE IF NOT EXISTS user_kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
 """
 
 DEFAULT_TEMPLATES = [
@@ -2106,6 +2112,60 @@ def update_protocol_run(run_id: int, fields: dict[str, Any]) -> dict[str, Any]:
     return run
 
 
+def get_sidebar_prefs() -> dict[str, Any]:
+    with connect() as conn:
+        rows = {
+            r["key"]: r["value"]
+            for r in conn.execute(
+                "SELECT key, value FROM user_kv WHERE key IN ('scratchpad', 'pinned_protocols')"
+            ).fetchall()
+        }
+    has_pins = "pinned_protocols" in rows
+    try:
+        pins = json.loads(rows["pinned_protocols"]) if has_pins else []
+        if not isinstance(pins, list):
+            pins = []
+    except Exception:
+        pins = []
+    return {
+        "scratchpad": rows.get("scratchpad", ""),
+        "pinned_protocols": [str(x).strip() for x in pins if str(x).strip()],
+        "pins_customized": has_pins,
+    }
+
+
+def update_sidebar_prefs(
+    scratchpad: str | None = None,
+    pinned_protocols: list[str] | None = None,
+) -> dict[str, Any]:
+    ts = now_iso()
+    with connect() as conn:
+        if scratchpad is not None:
+            conn.execute(
+                """
+                INSERT INTO user_kv (key, value, updated_at) VALUES ('scratchpad', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (str(scratchpad)[:20000], ts),
+            )
+        if pinned_protocols is not None:
+            seen: set[str] = set()
+            clean_pins: list[str] = []
+            for p in pinned_protocols:
+                s = str(p).strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    clean_pins.append(s)
+            conn.execute(
+                """
+                INSERT INTO user_kv (key, value, updated_at) VALUES ('pinned_protocols', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (json.dumps(clean_pins), ts),
+            )
+    return get_sidebar_prefs()
+
+
 def cleanup_deleted_protocol(slug: str) -> None:
     clean = slug.strip()
     if not clean:
@@ -2119,6 +2179,16 @@ def cleanup_deleted_protocol(slug: str) -> None:
             "UPDATE tasks SET protocol_slug = '' WHERE protocol_slug = ?",
             (clean,),
         )
+        prow = conn.execute("SELECT value FROM user_kv WHERE key = 'pinned_protocols'").fetchone()
+        if prow:
+            try:
+                cur = [str(x) for x in json.loads(prow["value"]) if str(x) != clean]
+                conn.execute(
+                    "UPDATE user_kv SET value = ?, updated_at = ? WHERE key = 'pinned_protocols'",
+                    (json.dumps(cur), now_iso()),
+                )
+            except Exception:
+                pass
 
 
 def get_briefing() -> dict[str, Any]:
@@ -2190,4 +2260,5 @@ def get_briefing() -> dict[str, Any]:
         "lcm_priority": queued_lcm,
         "rnaseq_counts": rnaseq_counts,
         "active_runs": active_runs,
+        "sidebar_prefs": get_sidebar_prefs(),
     }

@@ -86,6 +86,8 @@ def test_zero_leak_before_login_and_registration_lock(isolated_env):
     assert client.get("/api/projects/Cohort_Alpha/rnaseq-summary").status_code == 401
     assert client.put("/api/rnaseq/blocks", json={"project_slug": "Cohort_Alpha", "block_id": "B1"}).status_code == 401
     assert client.get("/api/projects/Cohort_Alpha/rnaseq-blocks.csv").status_code == 401
+    assert client.get("/api/sidebar-prefs").status_code == 401
+    assert client.put("/api/sidebar-prefs", json={"scratchpad": "x"}).status_code == 401
 
     # First account succeeds and locks public registration
     admin = _setup_admin(client, "alice", "secret123")
@@ -323,11 +325,22 @@ def test_protocol_parser_bench_run_and_update_status(isolated_env):
     assert "app_version" in upd
     assert "shell_version" in upd
 
+    # Sidebar scratchpad + pinned SOPs persist across devices and auto-prune on SOP removal
+    sp = client.put(
+        "/api/sidebar-prefs",
+        json={"scratchpad": "Order TRIzol; Box #14", "pinned_protocols": ["pcr_sop", "_example_sop"]},
+    ).json()
+    assert sp["scratchpad"] == "Order TRIzol; Box #14"
+    assert sp["pinned_protocols"] == ["pcr_sop", "_example_sop"]
+    assert sp["pins_customized"] is True
+    assert client.get("/api/briefing").json()["sidebar_prefs"]["scratchpad"] == "Order TRIzol; Box #14"
+
     # Removing HTML (with spaces), custom Markdown, and starter _example_sop protocols permanently deletes them
     active_run = client.post("/api/runs", json={"protocol_slug": "pcr_sop", "sample_count": 4}).json()
     assert active_run["status"] == "active"
     assert client.delete(f"/api/protocols/{html_sop['slug']}").status_code == 200
     assert client.delete("/api/protocols/pcr_sop").status_code == 200
+    assert client.get("/api/sidebar-prefs").json()["pinned_protocols"] == ["_example_sop"]
     assert client.delete("/api/protocols/_example_sop").status_code == 200
     assert client.delete("/api/protocols/_example_sop").status_code == 404
     assert client.get("/api/protocols").json() == []

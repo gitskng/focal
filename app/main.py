@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, markdown_sop, sync
 
-APP_VERSION = "0.6.2"
+APP_VERSION = "0.6.3"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -1011,6 +1011,23 @@ async def api_update_event(event_id: int, request: Request):
 def api_delete_event(event_id: int):
     db.delete_event(event_id)
     return {"ok": True}
+
+
+@app.get("/api/sidebar-prefs")
+def api_get_sidebar_prefs():
+    return db.get_sidebar_prefs()
+
+
+@app.put("/api/sidebar-prefs")
+async def api_put_sidebar_prefs(request: Request):
+    body = await request.json()
+    try:
+        return db.update_sidebar_prefs(
+            scratchpad=body.get("scratchpad") if "scratchpad" in body else None,
+            pinned_protocols=body.get("pinned_protocols") if "pinned_protocols" in body else None,
+        )
+    except Exception as exc:
+        raise _handle_err(exc)
 
 
 @app.get("/api/calendar.ics")
