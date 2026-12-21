@@ -2166,18 +2166,12 @@
               return `<tr data-proj-lib-id="${lib.id}" style="cursor:pointer">
                 <td><span class="comp-pill ${cCls}"><span class="comp-dot"></span>${esc(compLabel)}</span></td>
                 <td class="rna-sid">${esc(lib.sample_id)}</td>
-                <td class="rna-num muted">${lib.batch_no ? `B${esc(lib.batch_no)}` : "—"}${lib.prep_date ? ` · ${esc(lib.prep_date)}` : ""}</td>
                 <td class="rna-num muted">${esc(qpcr)}</td>
                 <td class="rna-num muted">${esc(tsPct)}</td>
                 <td class="rna-num">${lib.pooling_date ? esc(lib.pooling_date) : "—"}${rds ? ` <span class="muted">· ${esc(rds)}</span>` : ""}</td>
                 <td class="rna-num"${mapTip ? ` title="${esc(mapTip)}"` : ""}>${mapRds ? esc(mapRds) : `<span class="muted">—</span>`}</td>
                 <td class="rna-num">${lib.transcripts_detected != null ? esc(txTxt) : `<span class="muted">—</span>`}</td>
                 <td><span class="chip ${stMeta.cls}">${esc(stMeta.shortLabel)}</span></td>
-                <td>${
-                  lib.in_analysis
-                    ? `<span class="chip mint">Usable</span>`
-                    : `<span class="muted" style="font-size:12px">${lib.status === "sequenced" ? "Excluded (QC)" : "—"}</span>`
-                }</td>
               </tr>`;
             })
             .join("");
@@ -2185,19 +2179,17 @@
           subDrawer = `<tr class="blk-sub-drawer">
             <td colspan="${totalTableCols}">
               <div class="blk-sub-inner">
-                <table class="clean-table" style="font-size:12.5px;background:var(--paper);border:1px solid var(--line);border-radius:9px;overflow:hidden">
+                <table class="blk-sub-table">
                   <thead>
                     <tr>
                       <th>Compartment</th>
                       <th>Sample ID</th>
-                      <th>Batch / Prep</th>
                       <th>qPCR (nM)</th>
                       <th>TapeStation (%)</th>
                       <th>Pooling / Depth</th>
                       <th>Mapped Reads</th>
                       <th>Transcripts</th>
                       <th>Status</th>
-                      <th>Usable</th>
                     </tr>
                   </thead>
                   <tbody>${subRows}</tbody>
