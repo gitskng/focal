@@ -493,9 +493,14 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
     assert crypt_lib["status"] == "prepped"
     assert "qPCR: RETRY" in crypt_lib["notes"]
 
-    # Cohort filter isolates TONSIL
+    # Cohort filter isolates TONSIL; unsequenced filter collapses prepped + hold
     tonsil_only = client.get("/api/rnaseq?lib_type=LCM&project_slug=Unknown_Primary&cohort=TONSIL").json()
     assert tonsil_only["total_matching"] == 2
+    unseq_only = client.get("/api/rnaseq?project_slug=Unknown_Primary&status_filter=unsequenced").json()
+    assert unseq_only["status_counts"]["all"] == 3
+    assert unseq_only["status_counts"]["sequenced"] == 1
+    assert unseq_only["status_counts"]["unsequenced"] == 2
+    assert unseq_only["total_matching"] == 2
 
     # Natural block_id sort + NP/AP/Prospective filtering + IMMUNE->STROMAL mapping
     np_bulk = client.get("/api/rnaseq?lib_type=BULK&project_slug=Nasal_Polyp").json()

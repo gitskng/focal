@@ -113,11 +113,11 @@
     calYear: nowDate.getFullYear(),
     calMonth: nowDate.getMonth(), // 0-11
     showArchived: false,
-    rnaType: "LCM",         // LCM | BULK
-    rnaProject: "",         // project slug | "__ALL__" | "" (auto-select top project)
-    rnaCohort: "",          // "" | HNSCCUP | TONSIL
-    rnaStatus: "",          // "" | sequenced | prepped | hold | in_analysis
-    rnaComp: "",            // "" | compartment name
+    rnaType: "ALL",         // ALL | LCM | BULK
+    rnaProject: "__ALL__",  // "__ALL__" | project slug
+    rnaCohort: "",
+    rnaStatus: "",          // "" | sequenced | unsequenced
+    rnaComp: "",
     rnaShowAll: false,
     rnaseq: {
       libraries: [],
@@ -126,7 +126,7 @@
       type_counts: { LCM: 0, BULK: 0, ALL: 0 },
       project_counts: [],
       cohort_counts: [],
-      status_counts: { all: 0, sequenced: 0, prepped: 0, hold: 0, in_analysis: 0 },
+      status_counts: { all: 0, sequenced: 0, unsequenced: 0, prepped: 0, hold: 0, in_analysis: 0 },
       compartment_counts: [],
     },
     briefing: null,
@@ -429,27 +429,16 @@
     state.projectRnaSummary = await api(summaryUrl);
   }
 
-  async function loadRnaseq(autoPickProject = false) {
-    if (!state.rnaProject || autoPickProject) {
-      const probe = await api(`/api/rnaseq?lib_type=${encodeURIComponent(state.rnaType)}`);
-      const curProjEntry = (probe.project_counts || []).find((p) => p.slug === state.rnaProject);
-      if (state.rnaProject === "__ALL__") {
-        // Keep All Projects view
-      } else if (!state.rnaProject || (autoPickProject && (!curProjEntry || curProjEntry.count === 0))) {
-        const firstWithLibs = (probe.project_counts || []).find((p) => p.count > 0) || probe.project_counts?.[0];
-        state.rnaProject = firstWithLibs ? firstWithLibs.slug : "__ALL__";
-        state.rnaCohort = "";
-        state.rnaComp = "";
-      }
+  async function loadRnaseq() {
+    if (!state.rnaProject) state.rnaProject = "__ALL__";
+    const qs = new URLSearchParams();
+    if (state.rnaType && state.rnaType !== "ALL") {
+      qs.set("lib_type", state.rnaType);
     }
-
-    const qs = new URLSearchParams({ lib_type: state.rnaType });
     if (state.rnaProject && state.rnaProject !== "__ALL__") {
       qs.set("project_slug", state.rnaProject);
     }
-    if (state.rnaCohort) qs.set("cohort", state.rnaCohort);
     if (state.rnaStatus) qs.set("status_filter", state.rnaStatus);
-    if (state.rnaComp) qs.set("compartment", state.rnaComp);
     if (state.view === "lcm" && state.query) qs.set("search", state.query);
     state.rnaseq = await api(`/api/rnaseq?${qs.toString()}`);
   }
@@ -533,22 +522,10 @@
 
     // Sidebar active state
     $$(".nav-btn[data-nav]").forEach((btn) => {
-      const active = btn.dataset.nav === state.view && !state.subProject;
+      const active = btn.dataset.nav === state.view;
       btn.setAttribute("aria-current", active ? "true" : "false");
     });
     $$(".mob-tab").forEach((btn) => btn.classList.toggle("active", btn.dataset.nav === state.view));
-
-    // Sidebar workspaces (projects) quick list
-    $("#sidebar-projects").innerHTML = activeProjects()
-      .map(
-        (p) => `
-      <button class="nav-btn" data-open-proj="${esc(p.slug)}" aria-current="${state.view === "projects" && state.subProject === p.slug ? "true" : "false"}">
-        <svg class="icon"><use href="#i-folder" /></svg>
-        <span class="truncate">${esc(p.name)}</span>
-        ${p.blocker ? `<span class="nav-cnt warn">!</span>` : ""}
-      </button>`
-      )
-      .join("");
 
     // Top bar breadcrumb & primary contextual button
     const crumb = $("#bar-crumb");
@@ -648,7 +625,7 @@
             <strong>RNA-Seq libraries</strong>
             <small>${
               rnaCounts.total
-                ? `${Number(rnaCounts.sequenced || 0).toLocaleString()} sequenced · ${Number(rnaCounts.prepped || 0).toLocaleString()} pending pool`
+                ? `${Number(rnaCounts.total || 0).toLocaleString()} made · ${Number(rnaCounts.sequenced || 0).toLocaleString()} sequenced`
                 : "Import or add cDNA libraries"
             }</small>
           </div>
@@ -1287,22 +1264,30 @@
       ${
         !list.length
           ? `<div class="empty"><strong>No projects found</strong>Click "Sync Workspace" in the top bar.</div>`
-          : `<div class="list-rows">
-              ${list
-                .map((p) => {
-                  const ts = p.last_updated || (p.synced_at ? p.synced_at.slice(0, 10) : "—");
-                  return `
-                  <div class="list-row" style="cursor:pointer;padding:13px 12px" data-pcard="${esc(p.slug)}">
-                    <svg class="art" style="width:32px;height:32px"><use href="#art-folder" /></svg>
-                    <div class="row-main">
-                      <div class="row-title" style="font-size:15px">${esc(p.name)}</div>
-                    </div>
-                    ${p.archived ? `<span class="chip">Archived</span>` : ""}
-                    <span class="muted" style="font-variant-numeric:tabular-nums">Last updated ${esc(ts)}</span>
-                    <svg class="icon" style="color:var(--mute)"><use href="#i-chevron" /></svg>
-                  </div>`;
-                })
-                .join("")}
+          : `<div class="proj-glass-stage">
+              <div class="proj-glass-grid">
+                ${list
+                  .map((p) => {
+                    const ts = p.last_updated || (p.synced_at ? p.synced_at.slice(0, 10) : "—");
+                    return `
+                    <button type="button" class="proj-glass-card" data-pcard="${esc(p.slug)}">
+                      <div class="proj-glass-top">
+                        <div class="proj-glass-icon">
+                          <svg class="art"><use href="#art-folder" /></svg>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:8px">
+                          ${p.archived ? `<span class="chip">Archived</span>` : ""}
+                          <svg class="icon proj-glass-chev"><use href="#i-chevron" /></svg>
+                        </div>
+                      </div>
+                      <div>
+                        <div class="proj-glass-title">${esc(p.name)}</div>
+                        <div class="proj-glass-sub">Last updated ${esc(ts)}</div>
+                      </div>
+                    </button>`;
+                  })
+                  .join("")}
+              </div>
             </div>`
       }
     `;
@@ -2000,176 +1985,90 @@
     });
   }
 
-  /* --- 4. RNA-SEQ LIBRARY TRACKER (LCM / BULK, Project Toggle, Block-Ordered & Color Compartments) --- */
-  function buildRnaseqHtml(rnaData, projectSlug, embeddedInProject = false) {
+  /* --- 4. RNA-SEQ LIBRARY TRACKER (Overview + All/Sequenced/Unsequenced + 6-Column List) --- */
+  function buildRnaseqHtml(rnaData) {
     const {
       libraries = [],
-      total_matching = 0,
-      block_count = 0,
-      type_counts = { LCM: 0, BULK: 0, ALL: 0 },
       project_counts = [],
-      cohort_counts = [],
-      status_counts = { all: 0, sequenced: 0, prepped: 0, hold: 0, in_analysis: 0 },
-      compartment_counts = [],
+      status_counts = { all: 0, sequenced: 0, unsequenced: 0 },
     } = rnaData || {};
 
-    const activeType = embeddedInProject ? state.projectRnaType : state.rnaType;
-    const activeProj = embeddedInProject ? projectSlug : state.rnaProject;
-    const activeCohort = embeddedInProject ? state.projectRnaCohort : state.rnaCohort;
-    const activeStatus = embeddedInProject ? state.projectRnaStatus : state.rnaStatus;
-    const activeComp = embeddedInProject ? state.projectRnaComp : state.rnaComp;
-    const isAllProjs = !embeddedInProject && activeProj === "__ALL__";
+    const activeType = state.rnaType || "ALL";
+    const activeProj = state.rnaProject || "__ALL__";
+    const activeStatus = state.rnaStatus || "";
+    const isAllProjs = activeProj === "__ALL__";
 
     const qs = new URLSearchParams();
-    if (activeType) qs.set("lib_type", activeType);
-    if (activeProj && activeProj !== "__ALL__") qs.set("project_slug", activeProj);
-    if (activeCohort) qs.set("cohort", activeCohort);
+    if (activeType && activeType !== "ALL") qs.set("lib_type", activeType);
+    if (!isAllProjs) qs.set("project_slug", activeProj);
     if (activeStatus) qs.set("status_filter", activeStatus);
-    if (activeComp) qs.set("compartment", activeComp);
     if (state.query) qs.set("search", state.query);
     if (state.icsToken) qs.set("token", state.icsToken);
 
-    const summaryText =
-      `${total_matching.toLocaleString()} ${total_matching === 1 ? "library" : "libraries"} across ${block_count.toLocaleString()} ${block_count === 1 ? "block" : "blocks"}` +
-      ` · ${(status_counts.sequenced || 0).toLocaleString()} sequenced` +
-      ` · ${(status_counts.prepped || 0).toLocaleString()} pending pool` +
-      ` · ${(status_counts.hold || 0).toLocaleString()} hold`;
+    const madeCount = status_counts.all || 0;
+    const seqCount = status_counts.sequenced || 0;
+    const unseqCount =
+      status_counts.unsequenced !== undefined
+        ? status_counts.unsequenced
+        : Math.max(0, madeCount - seqCount);
+    const seqPct = madeCount > 0 ? `${Math.round((seqCount / madeCount) * 100)}%` : "0%";
 
-    const blockLibCounts = new Map();
-    for (const lib of libraries) {
-      const bkey = `${lib.project_slug}::${lib.block_id}`;
-      blockLibCounts.set(bkey, (blockLibCounts.get(bkey) || 0) + 1);
-    }
-
-    const rowCap = isAllProjs && !state.rnaShowAll ? 500 : libraries.length;
+    const rowCap = !state.rnaShowAll ? 500 : libraries.length;
     const shownLibs = libraries.slice(0, rowCap);
     const hiddenCount = libraries.length - shownLibs.length;
-    const totalForActiveType = project_counts.reduce((acc, x) => acc + (x.count || 0), 0);
 
-    let prevBlockKey = "";
     const rowsHtml = shownLibs
       .map((lib) => {
-        const bkey = `${lib.project_slug}::${lib.block_id}`;
-        const isBlockStart = bkey !== prevBlockKey;
-        prevBlockKey = bkey;
-        const bCnt = blockLibCounts.get(bkey) || 1;
-        const compLabel = lib.compartment || (lib.lib_type === "BULK" ? "BULK" : "ROI");
-        const compCls = compartmentColorClass(compLabel);
-        const stMeta = RNASEQ_STATUS_META[lib.status] || RNASEQ_STATUS_META.prepped;
-
         const qcParts = [];
         if (lib.qpcr_nm != null) qcParts.push(`${Number(lib.qpcr_nm).toFixed(1)} nM`);
         if (lib.ts4200_pct != null) qcParts.push(`${Number(lib.ts4200_pct).toFixed(0)}%`);
         if (lib.fragment_bp != null) qcParts.push(`${Math.round(Number(lib.fragment_bp))} bp`);
-        if (activeType === "LCM" && lib.area != null) {
-          const kArea = Number(lib.area) >= 1000 ? `${Math.round(Number(lib.area) / 1000)}k µm²` : `${Math.round(Number(lib.area))} µm²`;
-          qcParts.push(kArea);
-        }
-
-        const prepParts = [];
-        if (lib.batch_no) prepParts.push(`B${lib.batch_no}`);
-        if (lib.prep_date) prepParts.push(lib.prep_date);
-        if (lib.pcr_index) prepParts.push(`idx ${lib.pcr_index}`);
 
         const readsLabel = fmtReads(lib.sequenced_reads);
-        const poolText = lib.pooling_date
-          ? `${esc(lib.pooling_date)}${readsLabel ? ` <span class="muted">· ${esc(readsLabel)}</span>` : ""}`
-          : readsLabel
-          ? `<span class="muted">${esc(readsLabel)}</span>`
-          : `<span class="muted">—</span>`;
+        const isSeq = lib.status === "sequenced";
 
-        const blockMeta = [];
-        if (isAllProjs) blockMeta.push(lib.project_name || lib.project_slug.replace(/_/g, " "));
-        if (lib.cohort) blockMeta.push(lib.cohort);
-        if (lib.block_year != null) blockMeta.push(String(lib.block_year));
-
-        return `<tr class="${isBlockStart ? "block-start" : ""}" data-rna-id="${lib.id}">
-          <td>
-            ${
-              isBlockStart
-                ? `<div class="rna-block-cell">${esc(lib.block_id)}${bCnt > 1 ? `<span class="rna-block-cnt">&times;${bCnt}</span>` : ""}</div>
-                   ${blockMeta.length ? `<div class="row-sub" style="font-size:11.5px">${esc(blockMeta.join(" · "))}</div>` : ""}`
-                : `<div class="rna-block-cont">&#8627; ${esc(lib.block_id)}</div>`
-            }
-          </td>
-          <td>
-            <span class="comp-pill ${compCls}">
-              <span class="comp-dot"></span>${esc(compLabel)}
-            </span>
-          </td>
-          <td>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <span class="rna-sid">${esc(lib.sample_id)}</span>
-              ${lib.in_analysis ? `<span class="chip mint" style="padding:1px 6px;font-size:10.5px" title="Included in downstream project analysis matrix">In Analysis</span>` : ""}
-            </div>
-            ${lib.notes ? `<div class="row-sub" style="font-size:11.5px">${esc(lib.notes)}</div>` : ""}
-          </td>
-          <td class="rna-num muted">${prepParts.length ? esc(prepParts.join(" · ")) : "—"}</td>
+        return `<tr data-rna-id="${lib.id}">
+          <td class="rna-sid">${esc(lib.sample_id)}</td>
+          <td class="rna-num muted">${lib.prep_date ? esc(lib.prep_date) : "—"}</td>
           <td class="rna-num muted">${qcParts.length ? esc(qcParts.join(" · ")) : "—"}</td>
-          <td class="rna-num">${poolText}</td>
-          <td>
-            <span class="chip ${stMeta.cls}">${esc(stMeta.shortLabel)}</span>
-          </td>
+          <td class="rna-num muted">${lib.pooling_date ? esc(lib.pooling_date) : "—"}</td>
+          <td class="rna-num"${lib.sequenced_reads ? ` title="${Number(lib.sequenced_reads).toLocaleString()} reads"` : ""}>${readsLabel ? esc(readsLabel) : `<span class="muted">—</span>`}</td>
+          <td><span class="chip ${isSeq ? "rna-st-sequenced" : "rna-st-hold"}">${isSeq ? "Sequenced" : "Unsequenced"}</span></td>
         </tr>`;
       })
       .join("");
 
-    const altType = activeType === "LCM" ? "BULK" : "LCM";
-    const altCount = type_counts[altType] || 0;
-
     return `
-      ${
-        !embeddedInProject
-          ? `<div class="page-hdr">
-              <div>
-                <h1>RNA-Seq</h1>
-                <p>${esc(summaryText)}</p>
-              </div>
-              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                <button type="button" class="ghost-btn" id="btn-rna-import">Import XLSX / CSV</button>
-                <a class="ghost-btn" href="/api/rnaseq/export.csv?${qs.toString()}" download style="text-decoration:none">Export CSV</a>
-              </div>
-            </div>`
-          : `<div class="toolbar-row" style="justify-content:space-between">
-              <span class="muted">${esc(summaryText)}</span>
-              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                <button type="button" class="ghost-btn" id="btn-proj-add-rna">+ Add Library</button>
-                <button type="button" class="ghost-btn" id="btn-rna-import">Import XLSX / CSV</button>
-                <a class="ghost-btn" href="/api/rnaseq/export.csv?${qs.toString()}" download style="text-decoration:none">Export CSV</a>
-              </div>
-            </div>`
-      }
+      <div class="page-hdr">
+        <div>
+          <h1>RNA-Seq</h1>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button type="button" class="ghost-btn" id="btn-rna-import">Import XLSX / CSV</button>
+          <a class="ghost-btn" href="/api/rnaseq/export.csv?${qs.toString()}" download style="text-decoration:none">Export CSV</a>
+        </div>
+      </div>
 
       <div class="rna-stack">
-        <!-- Step 1: Separate by Type (LCM vs BULK) -->
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-          <div class="rna-type-bar" role="tablist" aria-label="Library input type">
-            <button type="button" class="rna-type-btn ${activeType === "LCM" ? "active" : ""}" data-rna-type="LCM">
-              <span class="rna-type-title">
-                <strong>LCM</strong>
-                <small>FFPE Tissue Sections</small>
-              </span>
-              <span class="rna-type-cnt">${(type_counts.LCM || 0).toLocaleString()}</span>
-            </button>
-            <button type="button" class="rna-type-btn ${activeType === "BULK" ? "active" : ""}" data-rna-type="BULK">
-              <span class="rna-type-title">
-                <strong>BULK</strong>
-                <small>Pre-isolated RNA</small>
-              </span>
-              <span class="rna-type-cnt">${(type_counts.BULK || 0).toLocaleString()}</span>
-            </button>
+        <div class="rna-kpi-grid">
+          <div class="rna-kpi-card">
+            <span class="rna-kpi-label">Libraries Made</span>
+            <strong class="rna-kpi-val">${madeCount.toLocaleString()}</strong>
+            <span class="rna-kpi-sub">${unseqCount.toLocaleString()} unsequenced</span>
           </div>
+          <div class="rna-kpi-card">
+            <span class="rna-kpi-label">Libraries Sequenced</span>
+            <strong class="rna-kpi-val is-seq">${seqCount.toLocaleString()}</strong>
+            <span class="rna-kpi-sub">${seqPct} of libraries made</span>
+          </div>
+        </div>
 
-          <!-- 3-State Status Filter -->
-          <div class="seg-group" style="flex-wrap:wrap">
+        <div class="toolbar-row" style="justify-content:space-between">
+          <div class="seg-group">
             ${[
-              ["", `All (${(status_counts.all || 0).toLocaleString()})`],
-              ["sequenced", `Sequenced (${(status_counts.sequenced || 0).toLocaleString()})`],
-              ["prepped", `Pending Pool (${(status_counts.prepped || 0).toLocaleString()})`],
-              ["hold", `Hold (${(status_counts.hold || 0).toLocaleString()})`],
-              ...(status_counts.in_analysis
-                ? [["in_analysis", `In Analysis (${status_counts.in_analysis.toLocaleString()})`]]
-                : []),
+              ["", `All (${madeCount.toLocaleString()})`],
+              ["sequenced", `Sequenced (${seqCount.toLocaleString()})`],
+              ["unsequenced", `Unsequenced (${unseqCount.toLocaleString()})`],
             ]
               .map(
                 ([k, lbl]) =>
@@ -2177,93 +2076,51 @@
               )
               .join("")}
           </div>
+
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <div class="seg-group" aria-label="Library type">
+              ${[
+                ["ALL", "All Types"],
+                ["LCM", "LCM"],
+                ["BULK", "BULK"],
+              ]
+                .map(
+                  ([k, lbl]) =>
+                    `<button type="button" class="seg-btn ${activeType === k ? "active" : ""}" data-rna-type="${k}">${lbl}</button>`
+                )
+                .join("")}
+            </div>
+            ${
+              project_counts.length
+                ? `<select class="text-in" id="rna-proj-sel" style="width:auto;min-height:32px;padding:4px 10px;font-size:12.5px">
+                    <option value="__ALL__" ${isAllProjs ? "selected" : ""}>All Projects</option>
+                    ${project_counts
+                      .map(
+                        (pc) =>
+                          `<option value="${esc(pc.slug)}" ${activeProj === pc.slug ? "selected" : ""}>${esc(pc.name)} (${pc.count.toLocaleString()})</option>`
+                      )
+                      .join("")}
+                  </select>`
+                : ""
+            }
+          </div>
         </div>
 
-        <!-- Step 2: Toggle Between Projects (global RNA-Seq view) -->
-        ${
-          !embeddedInProject && project_counts.length
-            ? `<div class="rna-proj-tabs" role="tablist" aria-label="Projects">
-                ${project_counts
-                  .map(
-                    (pc) => `
-                  <button type="button" class="rna-proj-pill ${activeProj === pc.slug ? "active" : ""} ${pc.count === 0 ? "zero" : ""}" data-rna-proj="${esc(pc.slug)}">
-                    <span>${esc(pc.name)}</span>
-                    <span class="pill-cnt">${pc.count.toLocaleString()}</span>
-                  </button>`
-                  )
-                  .join("")}
-                <button type="button" class="rna-proj-pill ${isAllProjs ? "active" : ""}" data-rna-proj="__ALL__">
-                  <span>All Projects</span>
-                  <span class="pill-cnt">${totalForActiveType.toLocaleString()}</span>
-                </button>
-              </div>`
-            : ""
-        }
-
-        <!-- Step 2b: Cohort Sub-Toggle + Compartment Color Legend -->
-        ${
-          cohort_counts.length || (activeType === "LCM" && compartment_counts.length)
-            ? `<div class="toolbar-row" style="gap:12px">
-                ${
-                  cohort_counts.length
-                    ? `<div class="seg-group">
-                        <button type="button" class="seg-btn ${!activeCohort ? "active" : ""}" data-rna-cohort="">All Cohorts (${cohort_counts.reduce((a, c) => a + c.count, 0).toLocaleString()})</button>
-                        ${cohort_counts
-                          .map(
-                            (c) =>
-                              `<button type="button" class="seg-btn ${activeCohort === c.cohort ? "active" : ""}" data-rna-cohort="${esc(c.cohort)}">${esc(c.cohort)} (${c.count.toLocaleString()})</button>`
-                          )
-                          .join("")}
-                      </div>`
-                    : ""
-                }
-                ${
-                  activeType === "LCM" && compartment_counts.length
-                    ? `<div class="rna-comp-strip" aria-label="Compartment filter">
-                        ${compartment_counts
-                          .map((cc) => {
-                            const cls = compartmentColorClass(cc.compartment);
-                            const sel = activeComp === cc.compartment;
-                            const dim = activeComp && !sel;
-                            return `<button type="button" class="comp-pill ${cls} ${sel ? "selected" : ""} ${dim ? "dimmed" : ""}" data-rna-comp="${esc(cc.compartment)}" title="Filter by ${esc(cc.compartment)}">
-                              <span class="comp-dot"></span>${esc(cc.compartment)} <span>${cc.count}</span>
-                            </button>`;
-                          })
-                          .join("")}
-                        ${
-                          activeComp
-                            ? `<button type="button" class="mini-text-btn" id="btn-clear-comp">Clear</button>`
-                            : ""
-                        }
-                      </div>`
-                    : ""
-                }
-              </div>`
-            : ""
-        }
-
-        <!-- Step 3: Libraries Ordered by Block ID with Highlighted Compartments -->
         ${
           !libraries.length
             ? `<div class="empty">
-                <strong>No ${esc(activeType)} libraries in this view</strong>
-                ${
-                  !activeStatus && !activeComp && !state.query && altCount > 0
-                    ? `<div>This project has <strong>${altCount.toLocaleString()} ${esc(altType)}</strong> libraries.</div>
-                       <div style="margin-top:10px"><button type="button" class="ghost-btn" data-rna-type="${esc(altType)}">Switch to ${esc(altType)}</button></div>`
-                    : `Import <code>raw_library_prep_summary.xlsx</code> or adjust the active filters above.`
-                }
+                <strong>No libraries match this filter</strong>
+                Import <code>raw_library_prep_summary.xlsx</code> or adjust the filter above.
               </div>`
             : `<div class="table-card">
                 <table class="rna-table">
                   <thead>
                     <tr>
-                      <th>Block ID</th>
-                      <th>Compartment</th>
                       <th>Sample ID</th>
-                      <th>Batch / Prep</th>
+                      <th>Prepped Date</th>
                       <th>QC Metrics</th>
-                      <th>Pooling / Depth</th>
+                      <th>Pooling Date</th>
+                      <th>Sequencing Depth</th>
                       <th>Status</th>
                     </tr>
                   </thead>
@@ -2284,105 +2141,41 @@
     `;
   }
 
-  function bindRnaseqControls(root, rnaData, projectSlug, embeddedInProject = false) {
+  function bindRnaseqControls(root, rnaData) {
     const libraries = rnaData?.libraries || [];
 
     root.querySelectorAll("[data-rna-type]").forEach((btn) =>
       btn.addEventListener("click", async () => {
-        const nextType = btn.dataset.rnaType;
-        if (embeddedInProject) {
-          state.projectRnaType = nextType;
-          state.projectRnaTypeLocked = true;
-          state.projectRnaComp = "";
-          await loadProjectRnaseq(projectSlug);
-        } else {
-          state.rnaType = nextType;
-          state.rnaComp = "";
-          state.rnaShowAll = false;
-          await loadRnaseq(true);
-        }
-        renderCanvas();
-      })
-    );
-
-    root.querySelectorAll("[data-rna-proj]").forEach((btn) =>
-      btn.addEventListener("click", async () => {
-        state.rnaProject = btn.dataset.rnaProj;
-        state.rnaCohort = "";
-        state.rnaComp = "";
+        state.rnaType = btn.dataset.rnaType || "ALL";
         state.rnaShowAll = false;
-        await loadRnaseq(false);
+        await loadRnaseq();
         renderCanvas();
       })
     );
 
-    root.querySelectorAll("[data-rna-cohort]").forEach((btn) =>
-      btn.addEventListener("click", async () => {
-        const c = btn.dataset.rnaCohort || "";
-        if (embeddedInProject) {
-          state.projectRnaCohort = c;
-          state.projectRnaComp = "";
-          await loadProjectRnaseq(projectSlug);
-        } else {
-          state.rnaCohort = c;
-          state.rnaComp = "";
-          await loadRnaseq(false);
-        }
-        renderCanvas();
-      })
-    );
+    root.querySelector("#rna-proj-sel")?.addEventListener("change", async (e) => {
+      state.rnaProject = e.target.value || "__ALL__";
+      state.rnaShowAll = false;
+      await loadRnaseq();
+      renderCanvas();
+    });
 
     root.querySelectorAll("[data-rna-st]").forEach((btn) =>
       btn.addEventListener("click", async () => {
-        const st = btn.dataset.rnaSt || "";
-        if (embeddedInProject) {
-          state.projectRnaStatus = st;
-          await loadProjectRnaseq(projectSlug);
-        } else {
-          state.rnaStatus = st;
-          state.rnaShowAll = false;
-          await loadRnaseq(false);
-        }
+        state.rnaStatus = btn.dataset.rnaSt || "";
+        state.rnaShowAll = false;
+        await loadRnaseq();
         renderCanvas();
       })
     );
-
-    root.querySelectorAll("[data-rna-comp]").forEach((btn) =>
-      btn.addEventListener("click", async () => {
-        const comp = btn.dataset.rnaComp || "";
-        if (embeddedInProject) {
-          state.projectRnaComp = state.projectRnaComp === comp ? "" : comp;
-          await loadProjectRnaseq(projectSlug);
-        } else {
-          state.rnaComp = state.rnaComp === comp ? "" : comp;
-          await loadRnaseq(false);
-        }
-        renderCanvas();
-      })
-    );
-
-    root.querySelector("#btn-clear-comp")?.addEventListener("click", async () => {
-      if (embeddedInProject) {
-        state.projectRnaComp = "";
-        await loadProjectRnaseq(projectSlug);
-      } else {
-        state.rnaComp = "";
-        await loadRnaseq(false);
-      }
-      renderCanvas();
-    });
 
     root.querySelector("#btn-rna-show-all")?.addEventListener("click", () => {
       state.rnaShowAll = true;
       renderCanvas();
     });
 
-    root.querySelector("#btn-proj-add-rna")?.addEventListener("click", () =>
-      openRnaseqLibrarySheet(null, projectSlug, state.projectRnaType)
-    );
-
     root.querySelector("#btn-rna-import")?.addEventListener("click", () =>
-      openRnaseqImportSheet(embeddedInProject ? projectSlug : "")
+      openRnaseqImportSheet(state.rnaProject && state.rnaProject !== "__ALL__" ? state.rnaProject : "")
     );
 
     root.querySelectorAll("[data-rna-id]").forEach((tr) =>
@@ -2394,8 +2187,8 @@
   }
 
   function renderLcm(canvas) {
-    canvas.innerHTML = buildRnaseqHtml(state.rnaseq, state.rnaProject, false);
-    bindRnaseqControls(canvas, state.rnaseq, state.rnaProject, false);
+    canvas.innerHTML = buildRnaseqHtml(state.rnaseq);
+    bindRnaseqControls(canvas, state.rnaseq);
   }
 
   /* --- 5. PROTOCOLS GALLERY & FOCUSED RUNNER --- */
@@ -3673,7 +3466,7 @@
         openRnaseqLibrarySheet(
           null,
           state.rnaProject && state.rnaProject !== "__ALL__" ? state.rnaProject : "",
-          state.rnaType
+          state.rnaType === "BULK" ? "BULK" : "LCM"
         );
       } else if (state.view === "protocols") {
         if (state.subProtocol) {

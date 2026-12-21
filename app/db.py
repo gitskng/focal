@@ -1249,16 +1249,27 @@ def get_rnaseq_view(
     eff_cohort = valid_cohorts.get(norm_cohort, "")
     after_cohort = [x for x in after_proj if not eff_cohort or x["cohort"] == eff_cohort]
 
-    # 4. Status counts (sequenced / prepped / hold)
-    status_counts = {"all": len(after_cohort), "sequenced": 0, "prepped": 0, "hold": 0, "in_analysis": 0}
+    # 4. Status counts (sequenced / unsequenced / prepped / hold)
+    status_counts = {
+        "all": len(after_cohort),
+        "sequenced": 0,
+        "unsequenced": 0,
+        "prepped": 0,
+        "hold": 0,
+        "in_analysis": 0,
+    }
     for item in after_cohort:
         st = item["status"]
         if st in status_counts:
             status_counts[st] += 1
+        if st != "sequenced":
+            status_counts["unsequenced"] += 1
         if item["in_analysis"]:
             status_counts["in_analysis"] += 1
 
-    if norm_status == "in_analysis":
+    if norm_status == "unsequenced":
+        after_status = [x for x in after_cohort if x["status"] != "sequenced"]
+    elif norm_status == "in_analysis":
         after_status = [x for x in after_cohort if x["in_analysis"]]
     elif norm_status in RNASEQ_STATUSES:
         after_status = [x for x in after_cohort if x["status"] == norm_status]
