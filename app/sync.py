@@ -5,6 +5,7 @@ import gzip
 import html
 import io
 import json
+import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
@@ -72,6 +73,7 @@ SKIP_HTML_PATTERNS = re.compile(
 VERSIONED_HTML_RE = re.compile(r"^(.+?)_v\d+(?:_[^/]+)?\.html$", re.IGNORECASE)
 SURGICAL_BLOCK_RE = re.compile(r"^[A-Z]{1,4}\d{2}-\d{3,}$")
 LEGACY_NP_SUFFIX_RE = re.compile(r"^\d+NP$", re.IGNORECASE)
+DUPLICATE_CPB_BLOCK_RE = re.compile(r"^CPB\d+-\d+$", re.IGNORECASE)
 EXTERNAL_ACC_RE = re.compile(
     r"(?<![A-Za-z0-9])("
     r"GSE\d{4,7}|PRJNA\d{4,9}|OMIX\d{4,8}|HRA\d{5,8}|"
@@ -1525,6 +1527,61 @@ def _discover_rnaseq_enrichment() -> tuple[dict[str, int], dict[int, int], dict[
         if len(c) >= 6 and c[:6].isdigit():
             ana_stts[pslug].add(int(c[:6]))
 
+    # Scan any user-configured external sequencing alignment output directories (stored in user_kv / env)
+    align_roots: list[Path] = []
+    env_adirs = os.environ.get("FOCAL_ALIGNMENT_DIRS", "").strip()
+    if env_adirs:
+        for p in env_adirs.split(os.pathsep):
+            if p.strip():
+                align_roots.append(Path(p.strip()))
+    try:
+        with connect() as conn:
+            arow = conn.execute("SELECT value FROM user_kv WHERE key = 'alignment_dirs'").fetchone()
+            if arow and arow["value"]:
+                parsed = json.loads(arow["value"])
+                if isinstance(parsed, list):
+                    for p in parsed:
+                        if str(p).strip():
+                            align_roots.append(Path(str(p).strip()))
+    except Exception:
+        pass
+
+    for aroot in align_roots:
+        if not aroot.is_dir():
+            continue
+        meta_files: list[Path] = []
+        for pat in ("*_alignment_meta.csv", "*/*_alignment_meta.csv", "*/*/*_alignment_meta.csv"):
+            meta_files.extend(sorted(aroot.glob(pat)))
+        seen_mf: set[Path] = set()
+        for mf in meta_files:
+            if mf in seen_mf or not mf.is_file():
+                continue
+            seen_mf.add(mf)
+            _assert_not_restricted(mf)
+            gc_cols: set[str] = set()
+            for gf in mf.parent.glob("*_gene_counts.csv"):
+                try:
+                    with gf.open("r", encoding="utf-8", errors="replace") as gfh:
+                        gc_cols.update(c.strip().strip('"') for c in next(csv.reader(gfh), [])[1:] if c.strip())
+                except OSError:
+                    pass
+            try:
+                with mf.open("r", encoding="utf-8", errors="replace") as mfh:
+                    for r in csv.DictReader(mfh):
+                        sid = (r.get("") or r.get("sample_id") or r.get("library_id") or "").strip().strip('"')
+                        if not sid:
+                            continue
+                        tot = _clean_opt_int(str(r.get("total") or r.get("depth") or ""))
+                        tcnt = _clean_opt_int(str(r.get("transcript_counts") or ""))
+                        if tot:
+                            reads_by_sid.setdefault(sid, tot)
+                            if len(sid) >= 6 and sid[:6].isdigit():
+                                reads_by_stt.setdefault(int(sid[:6]), tot)
+                        if "CPB" in sid.upper() and (not gc_cols or sid in gc_cols) and (tcnt is None or tcnt >= 1000):
+                            _add_ana_id("Nasal_Polyp", sid)
+            except OSError:
+                pass
+
     # 1. Unknown_Primary: prefer post-QC INCLUDE working set in input/discovery/metadata.csv (368 libs; SU002_B1 TUM dropped)
     up_meta = projects_dir / "Unknown_Primary" / "input" / "discovery" / "metadata.csv"
     up_counts = projects_dir / "Unknown_Primary" / "input" / "discovery" / "counts.csv"
@@ -1553,7 +1610,7 @@ def _discover_rnaseq_enrichment() -> tuple[dict[str, int], dict[int, int], dict[
         except OSError:
             pass
 
-    # 2. Nasal_Polyp: prefer post-QC selected matrices in 2_bioinformatics/split/NP_AP_*_QC/
+    # 2. Nasal_Polyp: prefer post-QC selected matrices in 2_bioinformatics/split/NP_AP_*_QC/, plus QC-passing prospective CPB rows
     np_lcm_qc = projects_dir / "Nasal_Polyp" / "2_bioinformatics" / "split" / "NP_AP_LCM_QC" / "NP_AP_LCM_selected_gene_counts.csv"
     np_bulk_qc = projects_dir / "Nasal_Polyp" / "2_bioinformatics" / "split" / "NP_AP_Bulk_QC" / "NP_AP_Bulk_selected_gene_counts.csv"
     np_raw_counts = projects_dir / "Nasal_Polyp" / "2_bioinformatics" / "input" / "gene_counts.csv"
@@ -1564,6 +1621,19 @@ def _discover_rnaseq_enrichment() -> tuple[dict[str, int], dict[int, int], dict[
             with cf.open("r", encoding="utf-8", errors="replace") as fh:
                 for col in next(csv.reader(fh), [])[1:]:
                     _add_ana_id("Nasal_Polyp", col)
+        except OSError:
+            pass
+    np_meta_draft = projects_dir / "Nasal_Polyp" / "2_bioinformatics" / "input" / "metadata_draft.csv"
+    if np_meta_draft.is_file():
+        _assert_not_restricted(np_meta_draft)
+        try:
+            with np_meta_draft.open("r", encoding="utf-8", errors="replace") as fh:
+                for r in csv.DictReader(fh):
+                    blk = (r.get("block_id") or "").strip()
+                    lid = (r.get("library_id") or "").strip()
+                    tcnt = _clean_opt_int(str(r.get("transcript_counts") or ""))
+                    if blk.upper().startswith("CPB") and lid and (tcnt is None or tcnt >= 1000):
+                        _add_ana_id("Nasal_Polyp", lid)
         except OSError:
             pass
 
@@ -1646,7 +1716,7 @@ def _load_np_clinical_groups(projects_dir: Path) -> dict[str, str]:
 def reconcile_np_clinical_blocks() -> dict[str, int]:
     projects_dir = get_paths()["projects_dir"]
     clin_groups = _load_np_clinical_groups(projects_dir)
-    _, _, ana_sids, ana_stts = _discover_rnaseq_enrichment()
+    reads_by_sid, reads_by_stt, ana_sids, ana_stts = _discover_rnaseq_enrichment()
     ts = now_iso()
 
     removed_legacy = 0
@@ -1662,7 +1732,7 @@ def reconcile_np_clinical_blocks() -> dict[str, int]:
             return {"removed_legacy": 0, "reattributed_ip": 0, "removed_other": 0, "tagged_np_ap": 0, "tagged_cpb": 0}
 
         np_rows = conn.execute(
-            "SELECT id, sample_id, stt, block_id, cohort, lib_type, compartment FROM rnaseq_libraries WHERE project_slug = 'Nasal_Polyp'"
+            "SELECT id, sample_id, stt, block_id, cohort, lib_type, compartment, sequenced_reads, in_analysis FROM rnaseq_libraries WHERE project_slug = 'Nasal_Polyp'"
         ).fetchall()
 
         for r in np_rows:
@@ -1672,18 +1742,26 @@ def reconcile_np_clinical_blocks() -> dict[str, int]:
             sid = r["sample_id"]
             stt = r["stt"]
 
-            # 1. Remove old-cohort *NP suffix blocks (e.g. 224NP)
-            if LEGACY_NP_SUFFIX_RE.match(bid):
+            # 1. Remove old-cohort *NP suffix blocks (e.g. 224NP) and duplicate CPB*-2 blocks (CPB015-2, CPB017-2)
+            if LEGACY_NP_SUFFIX_RE.match(bid) or DUPLICATE_CPB_BLOCK_RE.match(bid):
                 conn.execute("DELETE FROM rnaseq_libraries WHERE id = ?", (lid,))
                 removed_legacy += 1
                 continue
 
-            # 2. Retain CPB* prospective cohort blocks under Nasal_Polyp
+            # 2. Retain CPB* prospective cohort blocks under Nasal_Polyp & enrich alignment/QC usability
             if bid.upper().startswith("CPB"):
-                if r["cohort"] != "Prospective":
+                in_cpb_ana = (
+                    1
+                    if (sid in ana_sids.get("Nasal_Polyp", set()) or (stt is not None and stt in ana_stts.get("Nasal_Polyp", set())))
+                    else int(r["in_analysis"] or 0)
+                )
+                seq_reads = r["sequenced_reads"]
+                if seq_reads is None:
+                    seq_reads = reads_by_sid.get(sid) or (reads_by_stt.get(stt) if stt is not None else None)
+                if r["cohort"] != "Prospective" or int(r["in_analysis"] or 0) != in_cpb_ana or seq_reads != r["sequenced_reads"]:
                     conn.execute(
-                        "UPDATE rnaseq_libraries SET cohort = 'Prospective', updated_at = ? WHERE id = ?",
-                        (ts, lid),
+                        "UPDATE rnaseq_libraries SET cohort = 'Prospective', in_analysis = ?, sequenced_reads = ?, updated_at = ? WHERE id = ?",
+                        (in_cpb_ana, seq_reads, ts, lid),
                     )
                 tagged_cpb += 1
                 continue

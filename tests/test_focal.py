@@ -432,9 +432,19 @@ def _build_minimal_xlsx(rows: list[list[tuple[str, str]]]) -> bytes:
     return buf.getvalue()
 
 
-def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
+def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env, monkeypatch, tmp_path):
     client, proj_dir, _ = isolated_env
     admin = _setup_admin(client)
+
+    # Simulated external alignment run output (alignment_meta.csv + gene_counts.csv)
+    align_out = tmp_path / "pool_out" / "2026-12-19" / "NP"
+    align_out.mkdir(parents=True)
+    (align_out / "20261221_gene_counts.csv").write_text(",260531_CPB001_CT1\nACTB,1200\n", encoding="utf-8")
+    (align_out / "20261221_alignment_meta.csv").write_text(
+        ',total,transcript_counts,mappability\n260531_CPB001_CT1,9019383,27331,64.47\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FOCAL_ALIGNMENT_DIRS", str(tmp_path / "pool_out"))
 
     # Create Nasal_Polyp + Inverted_Papilloma projects with Deidentified_NP_Clinical Info.xlsx
     np_clin_dir = proj_dir / "Nasal_Polyp" / "2_bioinformatics" / "input" / "clinical"
@@ -485,8 +495,9 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
             [("date_serial", "45900"), ("num", "250030"), ("str", "NP"), ("str", "250030_BLK10"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "BLK_10"), ("str", "NA"), ("str", "NA"), ("str", "2025-09-10")],
             [("date_serial", "45900"), ("num", "250034"), ("str", "NP"), ("str", "250034_BLK10_IMM"), ("str", "FFPE_tissue_block_sections"), ("num", "92"), ("str", "BLK_10"), ("str", "IMMUNE"), ("num", "19.5"), ("str", "2025-09-10")],
             [("date_serial", "45900"), ("num", "250031"), ("str", "NP"), ("str", "250031_BLK2"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "BLK_2"), ("str", "NA"), ("str", "NA"), ("str", "")],
-            # Prospective CPB cohort block must be retained under Nasal_Polyp as Prospective
+            # Prospective CPB cohort block must be retained under Nasal_Polyp as Prospective (and CPB015-2 duplicate dropped)
             [("date_serial", "45900"), ("num", "260531"), ("str", "NP"), ("str", "260531_CPB001_CT1"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "CPB001"), ("str", "NA"), ("num", "15.0"), ("str", "2026-10-01")],
+            [("date_serial", "45900"), ("num", "260827"), ("str", "NP"), ("str", "260827_CPB015-2_EPI"), ("str", "FFPE_tissue_block_sections"), ("num", "99"), ("str", "CPB015-2"), ("str", "EPITHELIAL"), ("str", ""), ("str", "")],
             # Legacy *NP suffix block must be removed from Nasal_Polyp
             [("date_serial", "45900"), ("num", "250032"), ("str", "NP"), ("str", "250032_224NP"), ("str", "pre_isolated_RNA"), ("str", ""), ("str", "224NP"), ("str", "NA"), ("str", "NA"), ("str", "")],
             # Misattributed IP block in NP must be re-attributed to Inverted_Papilloma
@@ -538,6 +549,8 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env):
     ]
     assert np_sum["patients"][1]["compartment_map"]["STROMAL"]["prepared"] == 1
     assert np_sum["patients"][1]["compartment_map"]["BULK"]["prepared"] == 1
+    assert np_sum["patients"][2]["compartment_map"]["BULK"]["in_analysis"] == 1
+    assert np_sum["patients"][2]["libraries"][0]["sequenced_reads"] == 9019383
     ip_bulk = client.get("/api/rnaseq?lib_type=BULK&project_slug=Inverted_Papilloma").json()
     assert [lib["block_id"] for lib in ip_bulk["libraries"]] == ["BLK_99"]
 
