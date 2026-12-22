@@ -6,6 +6,8 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -14,7 +16,80 @@ using Microsoft.Web.WebView2.WinForms;
 
 [assembly: AssemblyTitle("Focal")]
 [assembly: AssemblyProduct("Focal")]
-[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyVersion("0.7.3.0")]
+
+static class Program
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SetDllDirectory(string lpPathName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr LoadLibrary(string lpFileName);
+
+    [STAThread]
+    static int Main()
+    {
+        try {
+            BootstrapEmbeddedRuntime();
+            return RunFocalApp();
+        } catch (Exception ex) {
+            MessageBox.Show(ex.Message, "Focal", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
+        }
+    }
+
+    static void BootstrapEmbeddedRuntime()
+    {
+        AppDomain.CurrentDomain.AssemblyResolve += OnResolveAssembly;
+        Assembly self = Assembly.GetExecutingAssembly();
+        using (Stream s = self.GetManifestResourceStream("WebView2Loader.dll")) {
+            if (s == null) return;
+            string rtDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                @"Focal\runtime\1.0.2903.40");
+            Directory.CreateDirectory(rtDir);
+            string loaderPath = Path.Combine(rtDir, "WebView2Loader.dll");
+            bool needWrite = !File.Exists(loaderPath);
+            if (!needWrite) {
+                try {
+                    needWrite = new FileInfo(loaderPath).Length != s.Length;
+                } catch (IOException) { }
+            }
+            if (needWrite) {
+                try {
+                    using (FileStream fs = new FileStream(loaderPath, FileMode.Create, FileAccess.Write, FileShare.Read)) {
+                        s.CopyTo(fs);
+                    }
+                } catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            SetDllDirectory(rtDir);
+            LoadLibrary(loaderPath);
+        }
+    }
+
+    static Assembly OnResolveAssembly(object sender, ResolveEventArgs args)
+    {
+        string shortName = new AssemblyName(args.Name).Name;
+        using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(shortName + ".dll")) {
+            if (s == null) return null;
+            byte[] raw = new byte[s.Length];
+            int offset = 0;
+            while (offset < raw.Length) {
+                int n = s.Read(raw, offset, raw.Length - offset);
+                if (n <= 0) break;
+                offset += n;
+            }
+            return Assembly.Load(raw);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int RunFocalApp()
+    {
+        return FocalApp.RunMain();
+    }
+}
 
 sealed class FocalApp : ApplicationContext
 {
@@ -35,29 +110,23 @@ sealed class FocalApp : ApplicationContext
     public int SshRemotePort = 8765;
     public Uri ActiveUri;
 
-    [STAThread]
-    static int Main()
+    public static int RunMain()
     {
-        try {
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Directory.CreateDirectory(DataDir);
-            bool first;
-            using (var sig = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceName, out first)) {
-                if (!first) {
-                    sig.Set();
-                    return 0;
-                }
-                using (var ctx = new FocalApp(sig)) {
-                    ctx.Start();
-                    Application.Run(ctx);
-                }
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Directory.CreateDirectory(DataDir);
+        bool first;
+        using (var sig = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceName, out first)) {
+            if (!first) {
+                sig.Set();
+                return 0;
             }
-            return 0;
-        } catch (Exception ex) {
-            MessageBox.Show(ex.Message, "Focal", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return 1;
+            using (var ctx = new FocalApp(sig)) {
+                ctx.Start();
+                Application.Run(ctx);
+            }
         }
+        return 0;
     }
 
     FocalApp(EventWaitHandle sig)

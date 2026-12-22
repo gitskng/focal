@@ -3,6 +3,16 @@
 <p align="center"><strong>Self-hosted lab assistant for multi-day experiments, project progress, RNA-Seq library tracking, and interactive Markdown protocols.</strong><br>
 Access your synced workspace from native macOS and Windows desktop applets or iPhone.</p>
 
+<p align="center">
+  <a href="https://github.com/gitskng/focal/releases/latest/download/Focal-macOS-arm64.dmg"><img src="https://img.shields.io/badge/Download_macOS_(Apple_Silicon)-.dmg-0f172a?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS (Apple Silicon .dmg)"></a>&nbsp;&nbsp;
+  <a href="https://github.com/gitskng/focal/releases/latest/download/Focal-Windows-x64.exe"><img src="https://img.shields.io/badge/Download_Windows_(64--bit)-.exe-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows (64-bit .exe)"></a>
+</p>
+
+| Platform | Direct Download | Quick Start |
+| --- | --- | --- |
+| **macOS** *(Apple Silicon — M1 / M2 / M3 / M4, macOS 13+)* | [**`Focal-macOS-arm64.dmg`**](https://github.com/gitskng/focal/releases/latest/download/Focal-macOS-arm64.dmg) | Open `.dmg`, drag **`Focal.app`** to `Applications` *(first launch: right-click &rarr; **Open** if macOS prompts)*, then press `⌘,` to enter your server URL or SSH host. |
+| **Windows** *(Windows 10 / 11 64-bit)* | [**`Focal-Windows-x64.exe`**](https://github.com/gitskng/focal/releases/latest/download/Focal-Windows-x64.exe) | Standalone single-file `.exe` (no installer or `.zip` extraction needed) — run directly and press `Ctrl+,` to enter your server URL or SSH host. |
+
 ---
 
 ## Features
@@ -43,8 +53,8 @@ Open `http://<your-server>:8765` once to create your administrator account (whic
 
 ## Native Desktop & Mobile Apps
 
-### macOS (`Focal.app` — AppKit + WKWebView)
-Download `Focal-macOS-*.dmg` from **Releases**, or build and install straight from your running server in one command:
+### macOS (`Focal.app` — AppKit + WKWebView, Apple Silicon)
+Download [**`Focal-macOS-arm64.dmg`**](https://github.com/gitskng/focal/releases/latest/download/Focal-macOS-arm64.dmg) from [**Releases**](https://github.com/gitskng/focal/releases/latest), or build and install straight from your running server in one command:
 ```bash
 curl -fsSL http://<your-server>:8765/mac-install.sh | bash
 ```
@@ -52,7 +62,7 @@ curl -fsSL http://<your-server>:8765/mac-install.sh | bash
 - Shortcuts: `⌘1`..`⌘5` views, `⌘N` New Item, `⇧⌘N` New Window, `⌘F` Filter.
 
 ### Windows 10 / 11 x64 (`Focal.exe` — WinForms + Edge WebView2)
-Download `Focal-Windows-x64.zip` from **Releases**, or compile and install straight from your running server in PowerShell (uses Windows' built-in `.NET Framework 4.8` `csc.exe`, no Visual Studio needed):
+Download standalone [**`Focal-Windows-x64.exe`**](https://github.com/gitskng/focal/releases/latest/download/Focal-Windows-x64.exe) from [**Releases**](https://github.com/gitskng/focal/releases/latest), or compile and install with a Start Menu shortcut straight from your running server in PowerShell (uses Windows' built-in `.NET Framework 4.8` `csc.exe`, no Visual Studio needed):
 ```powershell
 irm http://<your-server>:8765/win-install.ps1 | iex
 ```

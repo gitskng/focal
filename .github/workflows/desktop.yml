@@ -24,41 +24,57 @@ jobs:
           pytest -v
 
   package-mac:
-    runs-on: macos-latest
+    runs-on: macos-14
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Build Focal.app and macOS DMG
-        run: bash desktop/mac/build.sh output release
+      - name: Build Focal.app and macOS Apple Silicon DMG
+        run: |
+          bash desktop/mac/build.sh output release
+          test -f release/Focal-macOS-arm64.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: Focal-macOS-arm64
-          path: release/Focal-macOS-*.dmg
+          path: release/Focal-macOS-arm64.dmg
           if-no-files-found: error
-      - name: Publish macOS DMG to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release/Focal-macOS-*.dmg
 
   package-windows:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Build Focal.exe (WinForms + WebView2)
+      - name: Build standalone Focal-Windows-x64.exe (WinForms + embedded WebView2)
         shell: powershell
         run: |
           .\desktop\windows\build.ps1 -OutputDir output -NoShortcut
           New-Item -ItemType Directory -Path release -Force | Out-Null
+          Copy-Item -LiteralPath output\Focal.exe -Destination release\Focal-Windows-x64.exe -Force
+          if ((Get-Item -LiteralPath release\Focal-Windows-x64.exe).Length -lt 500000) {
+            throw "Standalone Focal-Windows-x64.exe is unexpectedly small; embedded WebView2 resources missing."
+          }
           Compress-Archive -Path output\* -DestinationPath release\Focal-Windows-x64.zip -Force
       - uses: actions/upload-artifact@v4
         with:
           name: Focal-Windows-x64
-          path: release/Focal-Windows-x64.zip
+          path: |
+            release/Focal-Windows-x64.exe
+            release/Focal-Windows-x64.zip
           if-no-files-found: error
-      - name: Publish Windows ZIP to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, package-mac, package-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish macOS DMG and Windows EXE to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release/Focal-Windows-x64.zip
+          files: |
+            dist/Focal-macOS-arm64.dmg
+            dist/Focal-Windows-x64.exe
+            dist/Focal-Windows-x64.zip
