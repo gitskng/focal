@@ -658,3 +658,24 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env, monkeypatc
     assert dq[0]["area_totals"] == [{"area": "STROMAL", "count": 3}, {"area": "EPITHELIAL", "count": 1}]
     np_csv = client.get("/api/projects/Nasal_Polyp/rnaseq-blocks.csv").text
     assert "2 STROMAL, 1 EPI" in np_csv or "1 EPI" in np_csv
+
+    # Mark BLK_10 as priority -> BLK_10 must sort ahead of BLK_2 in both Experiments queue and Patient summary
+    qp = client.put(
+        "/api/rnaseq/blocks",
+        json={"project_slug": "Nasal_Polyp", "block_id": "BLK_10", "dissection_priority": True},
+    ).json()
+    assert qp["dissection_priority"] is True
+    assert [it["block_id"] for it in qp["collated_queue"][0]["items"]] == ["BLK_10", "BLK_2"]
+    assert qp["collated_queue"][0]["priority_count"] == 1
+    np_sum = client.get("/api/projects/Nasal_Polyp/rnaseq-summary").json()
+    assert np_sum["patients"][0]["block_id"] == "BLK_10"
+    assert np_sum["patients"][0]["dissection_priority"] is True
+    np_prio_csv = client.get("/api/projects/Nasal_Polyp/rnaseq-blocks.csv").text
+    assert "[PRIORITY] 1 STROMAL" in np_prio_csv
+
+    # Unchecking priority restores natural Patient ID order
+    qu = client.put(
+        "/api/rnaseq/blocks",
+        json={"project_slug": "Nasal_Polyp", "block_id": "BLK_10", "dissection_priority": False},
+    ).json()
+    assert [it["block_id"] for it in qu["collated_queue"][0]["items"]] == ["BLK_2", "BLK_10"]

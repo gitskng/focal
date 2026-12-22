@@ -95,9 +95,12 @@
   function closeDissectPopover() {
     const pop = $("#dissect-pop");
     if (pop && !pop.hidden) {
+      const needsResort = pop.dataset.dirtyOrder === "1";
       pop.hidden = true;
       pop.innerHTML = "";
       pop.dataset.blockId = "";
+      pop.dataset.dirtyOrder = "";
+      if (needsResort) renderCanvas();
     }
   }
   const QUICK_CYCLE = ["need", "queued", "dissected", "qc_passed", "sequenced"];
@@ -1164,12 +1167,23 @@
                     const itemRows = (g.items || [])
                       .map((it) => {
                         const summaryStr = formatDissectionQueueText(it.queue);
-                        return `<div class="dq-item-row">
-                          <div style="min-width:0">
-                            <span class="dq-item-code">${esc(it.block_id)}</span>
-                            <span class="muted"> - </span>
-                            <strong>${esc(summaryStr)}</strong>
-                            ${it.remark ? `<span class="muted" style="margin-left:6px;font-size:12px">(${esc(it.remark)})</span>` : ""}
+                        return `<div class="dq-item-row ${it.priority ? "is-priority" : ""}">
+                          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+                            <input
+                              type="checkbox"
+                              class="pat-prio-chk"
+                              data-dq-prio-proj="${esc(g.project_slug)}"
+                              data-dq-prio-blk="${esc(it.block_id)}"
+                              ${it.priority ? "checked" : ""}
+                              title="Priority sample (appears first)"
+                            />
+                            <div style="min-width:0">
+                              <span class="dq-item-code">${esc(it.block_id)}</span>
+                              <span class="muted"> - </span>
+                              <strong>${esc(summaryStr)}</strong>
+                              ${it.priority ? `<span class="chip amber" style="margin-left:6px;font-size:10.5px;padding:1px 6px">Priority</span>` : ""}
+                              ${it.remark ? `<span class="muted" style="margin-left:6px;font-size:12px">(${esc(it.remark)})</span>` : ""}
+                            </div>
                           </div>
                           <button type="button" class="pat-q-clear" data-dq-done-proj="${esc(g.project_slug)}" data-dq-done-blk="${esc(it.block_id)}" title="Remove ${esc(it.block_id)} from dissection queue">&times;</button>
                         </div>`;
@@ -1180,7 +1194,7 @@
                       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px">
                         <div>
                           <strong style="font-size:15.5px">${esc(g.project_name)}</strong>
-                          <div class="row-sub">${g.patient_count} ${g.patient_count === 1 ? "patient" : "patients"} &middot; ${g.total_captures} ${g.total_captures === 1 ? "dissection" : "dissections"}</div>
+                          <div class="row-sub">${g.patient_count} ${g.patient_count === 1 ? "patient" : "patients"}${g.priority_count ? ` (${g.priority_count} priority)` : ""} &middot; ${g.total_captures} ${g.total_captures === 1 ? "dissection" : "dissections"}</div>
                         </div>
                         <div style="display:flex;gap:6px;align-items:center">
                           <button type="button" class="ghost-btn" data-dq-copy="${esc(g.project_slug)}" style="min-height:28px;padding:3px 9px;font-size:12px">Copy</button>
@@ -1279,7 +1293,9 @@
         if (!g) return;
         const lines = [
           `${g.project_name} (${g.patient_count} patients · ${g.total_captures} dissections)`,
-          ...(g.items || []).map((it) => `${it.block_id} - ${formatDissectionQueueText(it.queue)}`),
+          ...(g.items || []).map(
+            (it) => `${it.priority ? "[PRIORITY] " : ""}${it.block_id} - ${formatDissectionQueueText(it.queue)}`
+          ),
         ].join("\n");
         try {
           await navigator.clipboard.writeText(lines);
@@ -1287,6 +1303,22 @@
         } catch (_) {
           toast("Copy unavailable in this browser");
         }
+      })
+    );
+
+    canvas.querySelectorAll("[data-dq-prio-blk]").forEach((chk) =>
+      chk.addEventListener("change", async () => {
+        const pslug = chk.dataset.dqPrioProj;
+        const bid = chk.dataset.dqPrioBlk;
+        const res = await api("/api/rnaseq/blocks", {
+          method: "PUT",
+          body: { project_slug: pslug, block_id: bid, dissection_priority: chk.checked },
+        });
+        if (res.collated_queue && state.briefing) {
+          state.briefing.dissection_queue = res.collated_queue;
+        }
+        renderChrome();
+        renderCanvas();
       })
     );
 
@@ -1874,6 +1906,7 @@
     if (!entries.length) {
       return `<button type="button" class="pat-q-add" data-q-open="${esc(pat.block_id)}">+ Queue</button>`;
     }
+    const isPrio = Boolean(pat.dissection_priority);
     const pills = entries
       .map(([area, cnt]) => {
         const cls = compartmentColorClass(area);
@@ -1882,6 +1915,10 @@
       .join("");
     return `<div class="pat-q-wrap">
       <button type="button" class="pat-q-edit" data-q-open="${esc(pat.block_id)}" title="Edit queued dissection areas for ${esc(pat.block_id)}">${pills}</button>
+      <label class="pat-prio-inline ${isPrio ? "is-active" : ""}" title="Priority dissection (appears first)">
+        <input type="checkbox" class="pat-prio-chk" data-q-prio="${esc(pat.block_id)}" ${isPrio ? "checked" : ""} />
+        <span>Priority</span>
+      </label>
       <button type="button" class="pat-q-clear" data-q-clear="${esc(pat.block_id)}" title="Remove ${esc(pat.block_id)} from dissection queue">&times;</button>
     </div>`;
   }
@@ -1894,14 +1931,21 @@
       return;
     }
 
-    const persistQueue = async (nextQ) => {
+    const persistQueue = async (nextQ, nextPrio = pat.dissection_priority) => {
       const cleaned = {};
       for (const [k, v] of Object.entries(nextQ)) {
         const area = String(k || "").trim().toUpperCase();
         const cnt = Number(v) || 0;
         if (area && cnt > 0) cleaned[area] = Math.min(99, Math.round(cnt));
       }
+      const hadPrioActive = Boolean(pat.dissection_priority) && Object.values(pat.dissection_queue || {}).some((v) => Number(v) > 0);
+      const hasAny = Object.keys(cleaned).length > 0;
       pat.dissection_queue = cleaned;
+      pat.dissection_priority = hasAny ? Boolean(nextPrio) : false;
+      const nowPrioActive = Boolean(pat.dissection_priority) && hasAny;
+      if (hadPrioActive !== nowPrioActive) {
+        pop.dataset.dirtyOrder = "1";
+      }
 
       // Update cell in place without jumping scroll
       const cell = root.querySelector(`[data-q-cell="${CSS.escape(pat.block_id)}"]`);
@@ -1909,6 +1953,8 @@
         cell.innerHTML = buildPatientQueueCellHtml(pat, baseAreas);
         bindQueueCellButtons(cell, proj, allBlocks, root, baseAreas);
       }
+      const tr = cell?.closest("tr");
+      if (tr) tr.classList.toggle("is-priority-queued", nowPrioActive);
 
       const queuedCnt = allBlocks.filter((b) =>
         Object.values(b.dissection_queue || {}).some((v) => Number(v) > 0)
@@ -1918,13 +1964,18 @@
 
       const res = await api("/api/rnaseq/blocks", {
         method: "PUT",
-        body: { project_slug: proj.slug, block_id: pat.block_id, dissection_queue: cleaned },
+        body: {
+          project_slug: proj.slug,
+          block_id: pat.block_id,
+          dissection_queue: cleaned,
+          dissection_priority: Boolean(pat.dissection_priority),
+        },
       });
       if (res.collated_queue && state.briefing) {
         state.briefing.dissection_queue = res.collated_queue;
       }
       renderChrome();
-      if (state.projectRnaBlockFilter === "queued" && !Object.keys(cleaned).length) {
+      if (state.projectRnaBlockFilter === "queued" && !hasAny) {
         closeDissectPopover();
         renderCanvas();
       }
@@ -1941,6 +1992,11 @@
           <strong style="font-size:12.5px" class="truncate">Dissect &mdash; ${esc(pat.block_id)}</strong>
           <button type="button" class="mini-text-btn danger-text" id="dp-clear-all" style="padding:2px 6px">Clear</button>
         </div>
+        <label class="dissect-prio-row">
+          <input type="checkbox" class="pat-prio-chk" id="dp-prio-chk" ${pat.dissection_priority ? "checked" : ""} />
+          <span>Priority sample</span>
+          ${pat.dissection_priority ? `<span class="chip amber" style="margin-left:auto;font-size:10.5px;padding:1px 6px">First</span>` : ""}
+        </label>
         ${allAreas
           .map((area) => {
             const cnt = Number(curQ[area] || 0);
@@ -1968,7 +2024,18 @@
       `;
 
       pop.querySelector("#dp-clear-all")?.addEventListener("click", async () => {
-        await persistQueue({});
+        pat.dissection_priority = false;
+        await persistQueue({}, false);
+        renderPopBody();
+      });
+
+      pop.querySelector("#dp-prio-chk")?.addEventListener("change", async (e) => {
+        const wantPrio = Boolean(e.target.checked);
+        pat.dissection_priority = wantPrio;
+        pop.dataset.dirtyOrder = "1";
+        if (Object.values(pat.dissection_queue || {}).some((v) => Number(v) > 0)) {
+          await persistQueue(pat.dissection_queue || {}, wantPrio);
+        }
         renderPopBody();
       });
 
@@ -2026,6 +2093,25 @@
         if (pat) openDissectPopover(btn, proj, pat, allBlocks, root, baseAreas);
       })
     );
+    scopeEl.querySelectorAll("[data-q-prio]").forEach((chk) =>
+      chk.addEventListener("change", async (e) => {
+        e.stopPropagation();
+        closeDissectPopover();
+        const bid = chk.dataset.qPrio;
+        const pat = allBlocks.find((b) => b.block_id === bid);
+        if (!pat) return;
+        pat.dissection_priority = Boolean(chk.checked);
+        const res = await api("/api/rnaseq/blocks", {
+          method: "PUT",
+          body: { project_slug: proj.slug, block_id: bid, dissection_priority: pat.dissection_priority },
+        });
+        if (res.collated_queue && state.briefing) {
+          state.briefing.dissection_queue = res.collated_queue;
+        }
+        renderChrome();
+        renderCanvas();
+      })
+    );
     scopeEl.querySelectorAll("[data-q-clear]").forEach((btn) =>
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
@@ -2033,7 +2119,9 @@
         const bid = btn.dataset.qClear;
         const pat = allBlocks.find((b) => b.block_id === bid);
         if (!pat) return;
+        const wasPrio = Boolean(pat.dissection_priority);
         pat.dissection_queue = {};
+        pat.dissection_priority = false;
         const cell = root.querySelector(`[data-q-cell="${CSS.escape(bid)}"]`);
         if (cell) {
           cell.innerHTML = buildPatientQueueCellHtml(pat, baseAreas);
@@ -2046,13 +2134,13 @@
         if (qBtn) qBtn.textContent = `Queued (${queuedCnt})`;
         const res = await api("/api/rnaseq/blocks", {
           method: "PUT",
-          body: { project_slug: proj.slug, block_id: bid, dissection_queue: {} },
+          body: { project_slug: proj.slug, block_id: bid, dissection_queue: {}, dissection_priority: false },
         });
         if (res.collated_queue && state.briefing) {
           state.briefing.dissection_queue = res.collated_queue;
         }
         renderChrome();
-        if (state.projectRnaBlockFilter === "queued") renderCanvas();
+        if (state.projectRnaBlockFilter === "queued" || wasPrio) renderCanvas();
       })
     );
   }
@@ -2107,6 +2195,12 @@
         if (!hay.includes(q)) return false;
       }
       return true;
+    });
+
+    filteredPatients.sort((a, b) => {
+      const pa = hasQueue(a) && a.dissection_priority ? 0 : 1;
+      const pb = hasQueue(b) && b.dissection_priority ? 0 : 1;
+      return pa !== pb ? pa - pb : NATURAL_COLLATOR.compare(a.block_id, b.block_id);
     });
 
     const csvQs = new URLSearchParams();
@@ -2204,7 +2298,8 @@
           </tr>`;
         }
 
-        return `<tr class="blk-row ${pat.dissection_complete ? "is-complete" : ""}" data-blk-row="${esc(pat.block_id)}">
+        const isPrioQueued = hasQueue(pat) && Boolean(pat.dissection_priority);
+        return `<tr class="blk-row ${pat.dissection_complete ? "is-complete" : ""} ${isPrioQueued ? "is-priority-queued" : ""}" data-blk-row="${esc(pat.block_id)}">
           <td>
             <button type="button" class="blk-expand-btn" data-blk-exp="${esc(pat.block_id)}" title="Click to inspect individual libraries for ${esc(pat.block_id)}">
               <span class="blk-caret">${isExp ? "&#9662;" : "&#9656;"}</span>

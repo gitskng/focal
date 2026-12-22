@@ -281,6 +281,7 @@ CREATE TABLE IF NOT EXISTS rnaseq_block_status (
     block_id TEXT NOT NULL,
     dissection_complete INTEGER NOT NULL DEFAULT 0,
     dissection_queue_json TEXT NOT NULL DEFAULT '{}',
+    dissection_priority INTEGER NOT NULL DEFAULT 0,
     remark TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     UNIQUE(project_slug, block_id)
@@ -342,6 +343,8 @@ def init_db() -> None:
         bstat_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rnaseq_block_status)").fetchall()}
         if "dissection_queue_json" not in bstat_cols:
             conn.execute("ALTER TABLE rnaseq_block_status ADD COLUMN dissection_queue_json TEXT NOT NULL DEFAULT '{}'")
+        if "dissection_priority" not in bstat_cols:
+            conn.execute("ALTER TABLE rnaseq_block_status ADD COLUMN dissection_priority INTEGER NOT NULL DEFAULT 0")
 
         rlib_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rnaseq_libraries)").fetchall()}
         for col_name, col_def in (
@@ -1407,6 +1410,7 @@ def upsert_rnaseq_block_status(
     dissection_complete: bool | None = None,
     remark: str | None = None,
     dissection_queue: dict[str, Any] | None = None,
+    dissection_priority: bool | None = None,
 ) -> dict[str, Any]:
     ps = (project_slug or "").strip()
     bid = (block_id or "").strip()
@@ -1433,22 +1437,33 @@ def upsert_rnaseq_block_status(
             if remark is not None
             else (existing["remark"] if existing else "")
         )
+        cleaned_q = _clean_dissection_queue(dissection_queue) if dissection_queue is not None else None
         queue_json = (
-            json.dumps(_clean_dissection_queue(dissection_queue))
-            if dissection_queue is not None
+            json.dumps(cleaned_q)
+            if cleaned_q is not None
             else (existing["dissection_queue_json"] if existing and existing["dissection_queue_json"] else "{}")
         )
+        if dissection_priority is not None:
+            prio_val = 1 if bool(dissection_priority) else 0
+        elif cleaned_q is not None and not cleaned_q:
+            prio_val = 0
+        else:
+            prio_val = int(existing["dissection_priority"]) if existing and existing["dissection_priority"] else 0
+
         conn.execute(
             """
-            INSERT INTO rnaseq_block_status (project_slug, block_id, dissection_complete, dissection_queue_json, remark, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO rnaseq_block_status (
+                project_slug, block_id, dissection_complete, dissection_queue_json, dissection_priority, remark, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(project_slug, block_id) DO UPDATE SET
                 dissection_complete = excluded.dissection_complete,
                 dissection_queue_json = excluded.dissection_queue_json,
+                dissection_priority = excluded.dissection_priority,
                 remark = excluded.remark,
                 updated_at = excluded.updated_at
             """,
-            (ps, bid, comp_val, queue_json, rem_val, ts),
+            (ps, bid, comp_val, queue_json, prio_val, rem_val, ts),
         )
         row = conn.execute(
             "SELECT * FROM rnaseq_block_status WHERE project_slug = ? AND block_id = ?",
@@ -1457,6 +1472,7 @@ def upsert_rnaseq_block_status(
         assert row is not None
         d = dict(row)
         d["dissection_complete"] = bool(d["dissection_complete"])
+        d["dissection_priority"] = bool(d.get("dissection_priority", 0))
         d["dissection_queue"] = _parse_dissection_queue(d.pop("dissection_queue_json", "{}"))
         return d
 
@@ -1466,7 +1482,7 @@ def list_dissection_queue() -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT bs.project_slug, p.name AS project_name, p.compartments_json,
-                   bs.block_id, bs.dissection_queue_json, bs.remark
+                   bs.block_id, bs.dissection_queue_json, bs.dissection_priority, bs.remark
             FROM rnaseq_block_status bs
             JOIN projects p ON p.slug = bs.project_slug
             WHERE p.archived = 0
@@ -1498,6 +1514,7 @@ def list_dissection_queue() -> list[dict[str, Any]]:
             {
                 "block_id": r["block_id"],
                 "queue": q,
+                "priority": bool(r["dissection_priority"]),
                 "remark": r["remark"] or "",
             }
         )
@@ -1505,7 +1522,10 @@ def list_dissection_queue() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for ps, pdata in sorted(by_proj.items(), key=lambda kv: kv[1]["project_name"].lower()):
         order_idx = {c: i for i, c in enumerate(pdata["comp_order"])}
-        items_sorted = sorted(pdata["items"], key=lambda it: natural_sort_key(it["block_id"]))
+        items_sorted = sorted(
+            pdata["items"],
+            key=lambda it: (0 if it["priority"] else 1, natural_sort_key(it["block_id"])),
+        )
         area_totals_map: dict[str, int] = {}
         norm_items = []
         for it in items_sorted:
@@ -1521,6 +1541,7 @@ def list_dissection_queue() -> list[dict[str, Any]]:
                 {
                     "block_id": it["block_id"],
                     "queue": ordered_q,
+                    "priority": it["priority"],
                     "remark": it["remark"],
                 }
             )
@@ -1533,6 +1554,7 @@ def list_dissection_queue() -> list[dict[str, Any]]:
                 "project_slug": ps,
                 "project_name": pdata["project_name"],
                 "patient_count": len(norm_items),
+                "priority_count": sum(1 for x in norm_items if x["priority"]),
                 "total_captures": sum(x["count"] for x in area_totals),
                 "area_totals": area_totals,
                 "items": norm_items,
@@ -1553,7 +1575,7 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
             (ps,),
         ).fetchall()
         bstat_rows = conn.execute(
-            "SELECT block_id, dissection_complete, dissection_queue_json, remark, updated_at FROM rnaseq_block_status WHERE project_slug = ?",
+            "SELECT block_id, dissection_complete, dissection_queue_json, dissection_priority, remark, updated_at FROM rnaseq_block_status WHERE project_slug = ?",
             (ps,),
         ).fetchall()
 
@@ -1562,6 +1584,7 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
         r["block_id"]: {
             "dissection_complete": bool(r["dissection_complete"]),
             "dissection_queue": _parse_dissection_queue(r["dissection_queue_json"]),
+            "dissection_priority": bool(r["dissection_priority"]),
             "remark": r["remark"] or "",
             "updated_at": r["updated_at"] or "",
         }
@@ -1653,7 +1676,10 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
                 x["sample_id"],
             ),
         )
-        bmeta = block_notes.get(bid, {"dissection_complete": False, "dissection_queue": {}, "remark": "", "updated_at": ""})
+        bmeta = block_notes.get(
+            bid,
+            {"dissection_complete": False, "dissection_queue": {}, "dissection_priority": False, "remark": "", "updated_at": ""},
+        )
         is_comp = bool(bmeta["dissection_complete"])
         if is_comp:
             complete_patients += 1
@@ -1689,6 +1715,7 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
                 "block_year": years_here[0] if years_here else None,
                 "dissection_complete": is_comp,
                 "dissection_queue": bmeta["dissection_queue"],
+                "dissection_priority": bool(bmeta.get("dissection_priority", False)),
                 "remark": bmeta["remark"],
                 "prepared": prep_n,
                 "sequenced": seq_n,
@@ -1701,6 +1728,13 @@ def get_project_rnaseq_summary(project_slug: str, cohort: str | None = None) -> 
                 "libraries": blibs,
             }
         )
+
+    patients_out.sort(
+        key=lambda p: (
+            0 if (p["dissection_priority"] and p["dissection_queue"]) else 1,
+            natural_sort_key(p["block_id"]),
+        )
+    )
 
     tot_ov["complete_blocks"] = complete_patients
     tot_ov["incomplete_blocks"] = len(patients_out) - complete_patients

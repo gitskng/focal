@@ -2443,6 +2443,8 @@ def export_project_block_summary_csv(project_slug: str, cohort: str | None = Non
         dq_str = ", ".join(
             f"{cnt} {'EPI' if area == 'EPITHELIAL' else area}" for area, cnt in dq.items()
         )
+        if dq_str and pat.get("dissection_priority"):
+            dq_str = f"[PRIORITY] {dq_str}"
         writer.writerow(
             [
                 summary["project_slug"],
