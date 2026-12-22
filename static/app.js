@@ -117,6 +117,8 @@
   const state = {
     view: "today",          // today | experiments | projects | lcm | protocols
     subProject: null,       // slug when drilled into a project
+    cloudLite: false,
+    cloudUrl: "",
     projectTab: "overview", // overview | inputs | reports | lcm | changelog
     selectedReportIdx: 0,
     projectRnaType: "LCM",
@@ -545,8 +547,8 @@
     $("#cnt-today").className = `nav-cnt ${openToday ? "accent" : ""}`;
     $("#cnt-experiments").textContent = expBadgeCount || "";
     $("#cnt-experiments").className = `nav-cnt ${queuedPatientsTotal ? "accent" : ""}`;
-    $("#cnt-projects").textContent = hasBlockers ? `${b.blockers.length} !` : activeProjects().length || "";
-    $("#cnt-projects").className = `nav-cnt ${hasBlockers ? "warn" : ""}`;
+    $("#cnt-projects").textContent = state.cloudLite ? "VPN" : (hasBlockers ? `${b.blockers.length} !` : activeProjects().length || "");
+    $("#cnt-projects").className = `nav-cnt ${state.cloudLite ? "" : (hasBlockers ? "warn" : "")}`;
     $("#cnt-lcm").textContent = rnaTotal ? rnaTotal.toLocaleString() : "";
     $("#cnt-lcm").className = "nav-cnt";
     $("#cnt-protocols").textContent = b.active_runs.length ? "●" : "";
@@ -576,7 +578,10 @@
       crumb.innerHTML = `<strong>Experiments</strong>`;
       pBtn.innerHTML = `<svg class="icon"><use href="#i-plus" /></svg><span>New Experiment</span>`;
     } else if (state.view === "projects") {
-      if (state.subProject) {
+      if (state.cloudLite) {
+        crumb.innerHTML = `<strong>Projects</strong> <span class="chip amber" style="margin-left:6px">VPN Required</span>`;
+        pBtn.innerHTML = `<span>Back to Tasks</span>`;
+      } else if (state.subProject) {
         const p = state.projects.find((x) => x.slug === state.subProject);
         crumb.innerHTML = `<button class="crumb-back" id="btn-back-projs"><svg class="icon"><use href="#i-back" /></svg><span>Projects</span></button><strong>${esc(p?.name || state.subProject)}</strong>`;
         pBtn.innerHTML = `<svg class="icon"><use href="#i-edit" /></svg><span>Edit Progress</span>`;
@@ -1198,7 +1203,7 @@
                         </div>
                         <div style="display:flex;gap:6px;align-items:center">
                           <button type="button" class="ghost-btn" data-dq-copy="${esc(g.project_slug)}" style="min-height:28px;padding:3px 9px;font-size:12px">Copy</button>
-                          <button type="button" class="ghost-btn" data-dq-jump="${esc(g.project_slug)}" style="min-height:28px;padding:3px 9px;font-size:12px">Open Patient &rarr;</button>
+                          ${state.cloudLite ? "" : `<button type="button" class="ghost-btn" data-dq-jump="${esc(g.project_slug)}" style="min-height:28px;padding:3px 9px;font-size:12px">Open Patient &rarr;</button>`}
                         </div>
                       </div>
                       <div style="display:flex;flex-wrap:wrap;gap:6px">${areaChips}</div>
@@ -1445,16 +1450,31 @@
       <div class="page-hdr">
         <div>
           <h1>Projects</h1>
-          <p>${activeProjects().length} workspaces</p>
+          <p>${state.cloudLite ? "Campus / School VPN required" : `${activeProjects().length} workspaces`}</p>
         </div>
-        <div style="display:flex;gap:8px;align-items:center">
-          <button type="button" class="ghost-btn" id="btn-toggle-arch">${state.showArchived ? "Hide archived" : "Show archived"}</button>
-          <button type="button" class="ghost-btn" id="btn-add-proj">+ Custom</button>
-        </div>
+        ${
+          state.cloudLite
+            ? ""
+            : `<div style="display:flex;gap:8px;align-items:center">
+                <button type="button" class="ghost-btn" id="btn-toggle-arch">${state.showArchived ? "Hide archived" : "Show archived"}</button>
+                <button type="button" class="ghost-btn" id="btn-add-proj">+ Custom</button>
+              </div>`
+        }
       </div>
 
       ${
-        !list.length
+        state.cloudLite
+          ? `<div class="input-card" style="padding:28px 24px;align-items:flex-start;gap:10px;max-width:640px">
+              <span class="chip amber">Off-VPN · Cloud Lite Mode</span>
+              <strong style="font-size:16.5px">Projects are restricted to school VPN / campus Wi-Fi</strong>
+              <p style="margin:0;color:var(--mute);line-height:1.55">
+                Research project overviews, patient matrices, external cohorts, and bioinformatics HTML reports stay physically on your campus server and are never stored in the cloud.
+              </p>
+              <p style="margin:0;color:var(--mute);line-height:1.55">
+                You have full view &amp; edit access off-VPN to <strong>Tasks &amp; Calendar</strong>, <strong>Experiments &amp; Dissection Queue</strong>, <strong>RNA-Seq</strong>, <strong>Protocols</strong>, <strong>Timer</strong>, and <strong>Lab Memo</strong> — all changes sync automatically with your campus server.
+              </p>
+            </div>`
+          : !list.length
           ? `<div class="empty"><strong>No projects found</strong>Click "Sync Workspace" in the top bar.</div>`
           : `<div class="proj-glass-stage">
               <div class="proj-glass-grid">
@@ -1484,11 +1504,11 @@
       }
     `;
 
-    canvas.querySelector("#btn-toggle-arch").addEventListener("click", async () => {
+    canvas.querySelector("#btn-toggle-arch")?.addEventListener("click", async () => {
       state.showArchived = !state.showArchived;
       await loadAll();
     });
-    canvas.querySelector("#btn-add-proj").addEventListener("click", openNewProjectSheet);
+    canvas.querySelector("#btn-add-proj")?.addEventListener("click", openNewProjectSheet);
     canvas.querySelectorAll("[data-pcard]").forEach((el) =>
       el.addEventListener("click", () => navigate("projects", { subProject: el.dataset.pcard }))
     );
@@ -3768,30 +3788,47 @@
     const u = state.user;
     if (!u) return;
     openSheet(`Account (@${u.display_name})`, `
-      <p>Signed in as <strong>${esc(u.display_name)}</strong> (${u.is_admin ? "Administrator" : "Member"}). Data is synced across all devices signed into this account.</p>
-
-      <form id="f-acc-pdir" class="modal-body" style="border-top:1px solid var(--line);padding-top:12px">
-        <label class="field">Projects Folder on Server
-          <input type="text" id="ac-pdir" value="${esc(u.projects_dir || "")}" placeholder="Uses server default if blank" />
-        </label>
-        <div class="modal-btns">
-          <button type="submit" class="ghost-btn">Save &amp; Re-Sync Folder</button>
-        </div>
-      </form>
-
-      <form id="f-acc-pw" class="modal-body" style="border-top:1px solid var(--line);padding-top:12px">
-        <strong>Change Password</strong>
-        <div class="field-grid">
-          <label class="field">Current Password <input type="password" id="ac-curpw" required /></label>
-          <label class="field">New Password <input type="password" id="ac-newpw" minlength="6" required /></label>
-        </div>
-        <div class="modal-btns">
-          <button type="submit" class="ghost-btn">Update Password</button>
-        </div>
-      </form>
+      <p>Signed in as <strong>${esc(u.display_name)}</strong> (${u.is_admin ? "Administrator" : "Member"})${state.cloudLite ? ` &middot; <span class="chip amber">Off-VPN Cloud Lite</span>` : ""}. Data is synced across all devices signed into this account.</p>
 
       ${
-        u.is_admin
+        state.cloudUrl && !state.cloudLite
+          ? `<div class="modal-body" style="border-top:1px solid var(--line);padding-top:12px">
+              <strong>Off-VPN Cloud Lite URL</strong>
+              <p style="margin:2px 0 6px">Open this link on your iPhone, Mac, or Windows PC when off school VPN (Projects stay air-gapped on campus):</p>
+              <div style="display:flex;gap:8px">
+                <input type="text" class="text-in" value="${esc(state.cloudUrl)}" readonly style="flex:1;background:var(--field)" />
+                <button type="button" class="ghost-btn" id="btn-copy-cloud-url">Copy</button>
+              </div>
+            </div>`
+          : ""
+      }
+
+      ${
+        state.cloudLite
+          ? ""
+          : `<form id="f-acc-pdir" class="modal-body" style="border-top:1px solid var(--line);padding-top:12px">
+              <label class="field">Projects Folder on Server
+                <input type="text" id="ac-pdir" value="${esc(u.projects_dir || "")}" placeholder="Uses server default if blank" />
+              </label>
+              <div class="modal-btns">
+                <button type="submit" class="ghost-btn">Save &amp; Re-Sync Folder</button>
+              </div>
+            </form>
+
+            <form id="f-acc-pw" class="modal-body" style="border-top:1px solid var(--line);padding-top:12px">
+              <strong>Change Password</strong>
+              <div class="field-grid">
+                <label class="field">Current Password <input type="password" id="ac-curpw" required /></label>
+                <label class="field">New Password <input type="password" id="ac-newpw" minlength="6" required /></label>
+              </div>
+              <div class="modal-btns">
+                <button type="submit" class="ghost-btn">Update Password</button>
+              </div>
+            </form>`
+      }
+
+      ${
+        u.is_admin && !state.cloudLite
           ? `<form id="f-acc-add" class="modal-body" style="border-top:1px solid var(--line);padding-top:12px">
               <strong>Add Account</strong>
               <p>Public sign-up is locked. Add an isolated account for another user:</p>
@@ -3812,7 +3849,12 @@
         <button type="button" class="primary-btn" onclick="document.getElementById('modal-close').click()">Done</button>
       </div>
     `, (root) => {
-      root.querySelector("#f-acc-pdir").addEventListener("submit", async (e) => {
+      root.querySelector("#btn-copy-cloud-url")?.addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(state.cloudUrl); } catch (_) {}
+        toast("Copied Off-VPN Cloud Lite URL");
+      });
+
+      root.querySelector("#f-acc-pdir")?.addEventListener("submit", async (e) => {
         e.preventDefault();
         const res = await api("/api/account/settings", {
           method: "PATCH",
@@ -3824,7 +3866,7 @@
         await loadAll();
       });
 
-      root.querySelector("#f-acc-pw").addEventListener("submit", async (e) => {
+      root.querySelector("#f-acc-pw")?.addEventListener("submit", async (e) => {
         e.preventDefault();
         await api("/api/account/password", {
           method: "POST",
@@ -3991,7 +4033,9 @@
       if (state.view === "today") openTaskSheet();
       else if (state.view === "experiments") openStampSheet();
       else if (state.view === "projects") {
-        if (state.subProject) {
+        if (state.cloudLite) {
+          navigate("today");
+        } else if (state.subProject) {
           const p = state.projects.find((x) => x.slug === state.subProject);
           if (p) openEditProjectSheet(p);
         } else {
@@ -4219,14 +4263,16 @@
   async function enterAuthenticatedApp(user) {
     state.user = user;
     state.icsToken = user.ics_token || "";
-    $("#account-label").textContent = `@${user.display_name}`;
+    $("#account-label").textContent = state.cloudLite ? `@${user.display_name} · Off-VPN` : `@${user.display_name}`;
     $("#auth-screen").hidden = true;
     $("#shell").hidden = false;
     await loadAll();
-    try {
-      const st = await api("/api/system/update-status?check=false");
-      $("#update-dot").hidden = !st.update_available;
-    } catch (_) {}
+    if (!state.cloudLite) {
+      try {
+        const st = await api("/api/system/update-status?check=false");
+        $("#update-dot").hidden = !st.update_available;
+      } catch (_) {}
+    }
   }
 
   async function boot() {
@@ -4234,6 +4280,8 @@
     bindShell();
     const auth = await api("/api/auth/status");
     state.serverShellVersion = auth.shell_version || 3;
+    state.cloudLite = Boolean(auth.cloud_lite);
+    state.cloudUrl = auth.cloud_url || "";
     if (!auth.authenticated) {
       showAuthScreen(Boolean(auth.setup_required));
       return;

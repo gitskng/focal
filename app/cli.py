@@ -10,7 +10,7 @@ from typing import Any
 
 import uvicorn
 
-from . import auth, db, markdown_sop, sync
+from . import auth, cloud_sync, db, markdown_sop, sync
 
 
 def _print_json(data: Any) -> None:
@@ -565,13 +565,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_svc.add_argument("--enable", action="store_true", help="Enable and start focal.service immediately")
     p_svc.set_defaults(func=cmd_install_service)
 
+    p_cld = sub.add_parser("cloud", help="Deploy or sync Off-VPN Cloudflare Cloud Lite mirror")
+    cld_sub = p_cld.add_subparsers(dest="subcmd", required=True)
+    p_cd = cld_sub.add_parser("deploy", help="Bundle and deploy Focal Cloud Lite Worker")
+    p_cd.add_argument("--name", help="Cloudflare Worker name (default: focal-lite)")
+    p_cs = cld_sub.add_parser("sync", help="Run one two-way sync cycle immediately")
+    p_cs.add_argument("--force", action="store_true")
+    p_cld.set_defaults(func=cmd_cloud)
+
     return p
+
+
+def cmd_cloud(args: argparse.Namespace) -> None:
+    if args.subcmd == "deploy":
+        res = cloud_sync.deploy_cloud_worker(worker_name=args.name)
+        print(f"Deployed Focal Cloud Lite -> {res['cloud_url']}")
+        print(f"Initial sync: pushed users={res['initial_sync']['users_pushed']}")
+    elif args.subcmd == "sync":
+        res = cloud_sync.sync_once(force_push=args.force)
+        print(f"Sync complete: ops_applied={res['ops_applied']}, users_pushed={res['users_pushed']}")
 
 
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    if args.cmd in ("user", "serve", "install-service", "update"):
+    if args.cmd in ("user", "serve", "install-service", "update", "cloud"):
         args.func(args)
         return
 

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app import db, main, markdown_sop, sync
+from app import auth, cloud_sync, db, main, markdown_sop, sync
 
 
 @pytest.fixture()
@@ -48,6 +48,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     (restricted / "Master.xlsx").write_text("DO_NOT_READ", encoding="utf-8")
     (proj_dir / "restricted").mkdir()
 
+    monkeypatch.setenv("FOCAL_DISABLE_CLOUD_SYNC", "1")
     monkeypatch.setenv("FOCAL_DATA_DIR", str(data_dir))
     monkeypatch.setenv("FOCAL_PROTOCOLS_DIR", str(prot_dir))
     monkeypatch.setenv("FOCAL_PROJECTS_DIR", str(proj_dir))
@@ -679,3 +680,23 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env, monkeypatc
         json={"project_slug": "Nasal_Polyp", "block_id": "BLK_10", "dissection_priority": False},
     ).json()
     assert [it["block_id"] for it in qu["collated_queue"][0]["items"]] == ["BLK_2", "BLK_10"]
+
+    # Cloud Lite snapshot air-gaps Projects/reports/paths while preserving queue + priority + tasks + op replay
+    user_obj = auth.get_user_by_username("alice")
+    assert user_obj is not None
+    snap, _ = cloud_sync.build_user_snapshot(user_obj)
+    assert "projects" not in snap
+    assert "Cohort_Alpha" not in str(snap.get("reports", ""))
+    assert str(proj_dir) not in str(snap)
+    assert len(snap["block_statuses"]) >= 2
+    cloud_sync.apply_cloud_op_to_local(
+        user_obj,
+        {"action": "task.create", "assigned_id": 900001, "payload": {"title": "Off-VPN cloud task", "scheduled_date": "2026-12-23"}},
+    )
+    cloud_sync.apply_cloud_op_to_local(
+        user_obj,
+        {"action": "task.update", "id": 900001, "payload": {"status": "done"}},
+    )
+    all_t = client.get("/api/tasks?scope=all").json()
+    hit_t = [t for t in all_t if t["title"] == "Off-VPN cloud task"]
+    assert len(hit_t) == 1 and hit_t[0]["status"] == "done"

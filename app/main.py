@@ -14,9 +14,9 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import auth, db, markdown_sop, sync
+from . import auth, cloud_sync, db, markdown_sop, sync
 
-APP_VERSION = "0.7.4"
+APP_VERSION = "0.7.5"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -121,7 +121,11 @@ def build_ics(
 async def lifespan(_app: FastAPI):
     # Touch auth table on startup without exposing or scanning any user workspace
     auth.user_count()
-    yield
+    cloud_sync.start_background_sync()
+    try:
+        yield
+    finally:
+        cloud_sync.stop_background_sync()
 
 
 app = FastAPI(title="Focal", version=APP_VERSION, lifespan=lifespan)
@@ -166,7 +170,10 @@ async def auth_and_cache_middleware(request: Request, call_next):
 
     with db.user_scope(user):
         db.init_db()
-        return await call_next(request)
+        resp = await call_next(request)
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and resp.status_code < 400:
+            cloud_sync.poke()
+        return resp
 
 
 def _handle_err(exc: Exception) -> HTTPException:
@@ -303,9 +310,12 @@ def api_auth_status(request: Request):
             "app_version": APP_VERSION,
             "shell_version": SHELL_VERSION,
         }
+    cloud_cfg = cloud_sync.get_cloud_config()
     return {
         "authenticated": True,
         "setup_required": False,
+        "cloud_lite": False,
+        "cloud_url": cloud_cfg["url"],
         "app_version": APP_VERSION,
         "shell_version": SHELL_VERSION,
         "user": {
@@ -489,6 +499,12 @@ def api_apply_update():
         raise HTTPException(status_code=400, detail=f"git pull failed: {out}")
 
     _, new_sha = _git("rev-parse", "--short", "HEAD")
+    # Also refresh Cloudflare Cloud Lite bundle automatically if configured
+    if cloud_sync.is_configured():
+        try:
+            cloud_sync.deploy_cloud_worker()
+        except Exception:
+            pass
     # Check if managed by systemd user service; if so, restart gracefully after returning response
     svc_active = (
         subprocess.run(
