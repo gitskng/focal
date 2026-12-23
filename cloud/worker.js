@@ -5,7 +5,7 @@
 import { scryptSync, timingSafeEqual, randomBytes, createHash } from "node:crypto";
 import { ASSETS } from "./assets.js";
 
-const APP_VERSION = "0.7.5";
+const APP_VERSION = "0.7.6";
 const SHELL_VERSION = 3;
 const SESSION_COOKIE = "focal_session";
 
@@ -82,6 +82,70 @@ function todayIsoInTz(tz = "Asia/Singapore") {
   } catch (_) {
     return new Date().toISOString().slice(0, 10);
   }
+}
+
+function nowMinutesInTz(tz = "Asia/Singapore") {
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: tz,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date());
+    const hr = Number(parts.find((p) => p.type === "hour")?.value || 0) % 24;
+    const mn = Number(parts.find((p) => p.type === "minute")?.value || 0);
+    return hr * 60 + mn;
+  } catch (_) {
+    const d = new Date();
+    return d.getUTCHours() * 60 + d.getUTCMinutes();
+  }
+}
+
+function parseEventEndMinutes(ev) {
+  const et = String(ev?.end_time || "").trim();
+  const mEt = et.match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+  if (mEt) return Number(mEt[1]) * 60 + Number(mEt[2]);
+
+  const toMin = (hStr, mStr, ampm, hasColon) => {
+    if (!ampm && !hasColon) return null;
+    let h = Number(hStr);
+    const m = mStr ? Number(mStr) : 0;
+    if (m > 59) return null;
+    if (ampm) {
+      if (h < 1 || h > 12) return null;
+      const isPm = ampm.toLowerCase().startsWith("p");
+      if (isPm && h !== 12) h += 12;
+      else if (!isPm && h === 12) h = m === 0 ? 24 : 0;
+    } else if (h > 24 || (h === 24 && m > 0)) {
+      return null;
+    }
+    return h * 60 + m;
+  };
+
+  const rangeRe = /\b(?:\d{1,2})(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)?\s*(?:to|until|till|[-–—~])\s*(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b/gi;
+  const untilRe = /\b(?:until|till|ends?\s+at)\s*(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b/i;
+
+  for (const text of [String(ev?.notes || ""), String(ev?.title || "")]) {
+    if (!text) continue;
+    for (const m of text.matchAll(rangeRe)) {
+      const mins = toMin(m[1], m[2], m[3], m[2] != null);
+      if (mins != null) return mins;
+    }
+    const m2 = text.match(untilRe);
+    if (m2) {
+      const mins = toMin(m2[1], m2[2], m2[3], m2[2] != null);
+      if (mins != null) return mins;
+    }
+  }
+  return null;
+}
+
+function isEventOverInTz(ev, refToday, nowMin) {
+  const edate = String(ev?.end_date || "");
+  if (edate < refToday) return true;
+  if (edate > refToday) return false;
+  const endMin = parseEventEndMinutes(ev);
+  return endMin != null && nowMin >= endMin;
 }
 
 function addDaysIso(isoDate, deltaDays) {
@@ -465,6 +529,8 @@ function applyMutationOp(st, op, nextIdFn) {
       title: String(p.title || "").trim(),
       start_date: sdate,
       end_date: p.end_date || sdate,
+      start_time: String(p.start_time || "").trim(),
+      end_time: String(p.end_time || "").trim(),
       category: String(p.category || "event").toLowerCase(),
       notes: String(p.notes || "").trim(),
       created_at: nowIso,
@@ -476,7 +542,7 @@ function applyMutationOp(st, op, nextIdFn) {
   if (act === "event.update") {
     const ev = st.events.find((x) => Number(x.id) === Number(op.id));
     if (!ev) return null;
-    for (const k of ["title", "start_date", "end_date", "category", "notes"]) {
+    for (const k of ["title", "start_date", "end_date", "start_time", "end_time", "category", "notes"]) {
       if (p[k] !== undefined && p[k] !== null) ev[k] = String(p[k]).trim();
     }
     return ev;
@@ -1029,7 +1095,10 @@ export class FocalLiteStore {
       if (path === "/api/briefing" && method === "GET") {
         const decTasks = decorateTasks(st.tasks, st.experiments, refToday);
         const todayTasks = filterTasksByScope(decTasks, "today", refToday);
-        const todayEvents = (st.events || []).filter((ev) => ev.start_date <= refToday && ev.end_date >= refToday);
+        const nowMin = nowMinutesInTz(st.tz);
+        const todayEvents = (st.events || []).filter(
+          (ev) => ev.start_date <= refToday && ev.end_date >= refToday && !isEventOverInTz(ev, refToday, nowMin)
+        );
         const dq = buildCollatedDissectionQueue(st.block_statuses);
         const rnaView = buildRnaseqView(st.rnaseq_libraries, new URL("https://x/api/rnaseq"));
         const activeRuns = (st.runs || []).filter((r) => r.status === "active");

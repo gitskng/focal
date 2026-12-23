@@ -232,6 +232,8 @@ CREATE TABLE IF NOT EXISTS blocked_events (
     title TEXT NOT NULL,
     start_date TEXT NOT NULL,
     end_date TEXT NOT NULL,
+    start_time TEXT NOT NULL DEFAULT '',
+    end_time TEXT NOT NULL DEFAULT '',
     category TEXT NOT NULL DEFAULT 'event',
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
@@ -345,6 +347,11 @@ def init_db() -> None:
             conn.execute("ALTER TABLE rnaseq_block_status ADD COLUMN dissection_queue_json TEXT NOT NULL DEFAULT '{}'")
         if "dissection_priority" not in bstat_cols:
             conn.execute("ALTER TABLE rnaseq_block_status ADD COLUMN dissection_priority INTEGER NOT NULL DEFAULT 0")
+
+        ev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(blocked_events)").fetchall()}
+        for col_name in ("start_time", "end_time"):
+            if col_name not in ev_cols:
+                conn.execute(f"ALTER TABLE blocked_events ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
 
         rlib_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rnaseq_libraries)").fetchall()}
         for col_name, col_def in (
@@ -2090,11 +2097,90 @@ def delete_task(task_id: int) -> None:
 
 # --- Blocked Dates / Events ---
 
+_TIME_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_TIME_RANGE_END_RE = re.compile(
+    r"\b(?:\d{1,2})(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)?\s*(?:to|until|till|[-–—~])\s*"
+    r"(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b",
+    re.IGNORECASE,
+)
+_TIME_UNTIL_RE = re.compile(
+    r"\b(?:until|till|ends?\s+at)\s*(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_event_time(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = _TIME_HHMM_RE.match(s)
+    if not m:
+        raise ValueError(f"Invalid time '{s}' (expected HH:MM)")
+    return s
+
+
+def _to_minutes_12_or_24(hr_s: str, min_s: str | None, ampm_s: str | None, has_colon: bool) -> int | None:
+    if not ampm_s and not has_colon:
+        return None
+    hr = int(hr_s)
+    mn = int(min_s) if min_s else 0
+    if mn > 59:
+        return None
+    if ampm_s:
+        if hr < 1 or hr > 12:
+            return None
+        is_pm = ampm_s.lower().startswith("p")
+        if is_pm and hr != 12:
+            hr += 12
+        elif not is_pm and hr == 12:
+            hr = 24 if mn == 0 else 0
+    else:
+        if hr > 24 or (hr == 24 and mn > 0):
+            return None
+    return hr * 60 + mn
+
+
+def parse_event_end_minutes(ev: dict[str, Any]) -> int | None:
+    et = str(ev.get("end_time") or "").strip()
+    m_et = _TIME_HHMM_RE.match(et)
+    if m_et:
+        return int(m_et.group(1)) * 60 + int(m_et.group(2))
+
+    for text in (str(ev.get("notes") or ""), str(ev.get("title") or "")):
+        if not text:
+            continue
+        for m in _TIME_RANGE_END_RE.finditer(text):
+            mins = _to_minutes_12_or_24(m.group(1), m.group(2), m.group(3), m.group(2) is not None)
+            if mins is not None:
+                return mins
+        m2 = _TIME_UNTIL_RE.search(text)
+        if m2:
+            mins = _to_minutes_12_or_24(m2.group(1), m2.group(2), m2.group(3), m2.group(2) is not None)
+            if mins is not None:
+                return mins
+    return None
+
+
+def is_event_over(ev: dict[str, Any], now_dt: datetime | None = None) -> bool:
+    now = now_dt or datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    edate = str(ev.get("end_date") or "")
+    if edate < today_str:
+        return True
+    if edate > today_str:
+        return False
+    end_min = parse_event_end_minutes(ev)
+    if end_min is not None and (now.hour * 60 + now.minute) >= end_min:
+        return True
+    return False
+
 
 def create_event(
     title: str,
     start_date: str | None = None,
     end_date: str | None = None,
+    start_time: str = "",
+    end_time: str = "",
     category: str = "event",
     notes: str = "",
 ) -> dict[str, Any]:
@@ -2105,16 +2191,20 @@ def create_event(
     edate = date.fromisoformat(end_date or sdate).isoformat()
     if edate < sdate:
         raise ValueError("End date cannot be earlier than start date")
+    stime = _clean_event_time(start_time)
+    etime = _clean_event_time(end_time)
+    if sdate == edate and stime and etime and etime < stime:
+        raise ValueError("End time cannot be earlier than start time")
     cat = (category or "event").strip().lower()
     if cat not in EVENT_CATEGORIES:
         raise ValueError(f"Invalid event category: {cat}")
     with connect() as conn:
         cur = conn.execute(
             """
-            INSERT INTO blocked_events (title, start_date, end_date, category, notes, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO blocked_events (title, start_date, end_date, start_time, end_time, category, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (clean_title, sdate, edate, cat, notes.strip(), now_iso()),
+            (clean_title, sdate, edate, stime, etime, cat, notes.strip(), now_iso()),
         )
         eid = int(cur.lastrowid)
         row = conn.execute("SELECT * FROM blocked_events WHERE id = ?", (eid,)).fetchone()
@@ -2165,10 +2255,26 @@ def update_event(event_id: int, fields: dict[str, Any]) -> dict[str, Any]:
         )
         if new_end < new_start:
             raise ValueError("End date cannot be earlier than start date")
+        new_stime = (
+            _clean_event_time(fields["start_time"])
+            if "start_time" in fields and fields["start_time"] is not None
+            else (row["start_time"] or "")
+        )
+        new_etime = (
+            _clean_event_time(fields["end_time"])
+            if "end_time" in fields and fields["end_time"] is not None
+            else (row["end_time"] or "")
+        )
+        if new_start == new_end and new_stime and new_etime and new_etime < new_stime:
+            raise ValueError("End time cannot be earlier than start time")
         if "start_date" in fields and fields["start_date"]:
             updates["start_date"] = new_start
         if "end_date" in fields and fields["end_date"]:
             updates["end_date"] = new_end
+        if "start_time" in fields and fields["start_time"] is not None:
+            updates["start_time"] = new_stime
+        if "end_time" in fields and fields["end_time"] is not None:
+            updates["end_time"] = new_etime
         if updates:
             set_clause = ", ".join(f"{k} = ?" for k in updates)
             conn.execute(f"UPDATE blocked_events SET {set_clause} WHERE id = ?", (*updates.values(), event_id))
@@ -2417,9 +2523,14 @@ def get_briefing() -> dict[str, Any]:
                 """
             ).fetchone()
         )
-    today = today_iso()
+    now_dt = datetime.now()
+    today = now_dt.strftime("%Y-%m-%d")
     active_runs = list_protocol_runs(active_only=True)
-    today_events = [e for e in list_events() if e["start_date"] <= today <= e["end_date"]]
+    today_events = [
+        e
+        for e in list_events()
+        if e["start_date"] <= today <= e["end_date"] and not is_event_over(e, now_dt)
+    ]
     return {
         "date": today,
         "today_tasks": today_tasks,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "focal"
-version = "0.7.5"
+version = "0.7.6"
 description = "Focal — Local-first Lab PA for experiments, project progress, LCM tracking, and interactive Markdown protocols"
 requires-python = ">=3.11"
 dependencies = [

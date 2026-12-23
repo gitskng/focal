@@ -205,6 +205,8 @@ def apply_cloud_op_to_local(user: dict[str, Any], op: dict[str, Any]) -> None:
                 title=str(p.get("title") or ""),
                 start_date=sdate,
                 end_date=p.get("end_date") or sdate,
+                start_time=str(p.get("start_time") or ""),
+                end_time=str(p.get("end_time") or ""),
                 category=str(p.get("category") or "event"),
                 notes=str(p.get("notes") or ""),
             )

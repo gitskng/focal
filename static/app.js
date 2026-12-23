@@ -226,10 +226,75 @@
     return state.events.filter((ev) => ev.start_date <= iso && iso <= ev.end_date);
   }
 
+  function fmtClock12(hhmm) {
+    const m = String(hhmm || "").trim().match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+    if (!m) return hhmm || "";
+    let h = Number(m[1]);
+    const ampm = h >= 12 ? "PM" : "AM";
+    h = h % 12 || 12;
+    return `${h}:${m[2]} ${ampm}`;
+  }
+
+  function parseEventEndMinutes(ev) {
+    const et = String(ev?.end_time || "").trim();
+    const mEt = et.match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+    if (mEt) return Number(mEt[1]) * 60 + Number(mEt[2]);
+
+    const toMin = (hStr, mStr, ampm, hasColon) => {
+      if (!ampm && !hasColon) return null;
+      let h = Number(hStr);
+      const m = mStr ? Number(mStr) : 0;
+      if (m > 59) return null;
+      if (ampm) {
+        if (h < 1 || h > 12) return null;
+        const isPm = ampm.toLowerCase().startsWith("p");
+        if (isPm && h !== 12) h += 12;
+        else if (!isPm && h === 12) h = m === 0 ? 24 : 0;
+      } else if (h > 24 || (h === 24 && m > 0)) {
+        return null;
+      }
+      return h * 60 + m;
+    };
+
+    const rangeRe = /\b(?:\d{1,2})(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)?\s*(?:to|until|till|[-–—~])\s*(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b/gi;
+    const untilRe = /\b(?:until|till|ends?\s+at)\s*(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\b/i;
+
+    for (const text of [String(ev?.notes || ""), String(ev?.title || "")]) {
+      if (!text) continue;
+      for (const m of text.matchAll(rangeRe)) {
+        const mins = toMin(m[1], m[2], m[3], m[2] != null);
+        if (mins != null) return mins;
+      }
+      const m2 = text.match(untilRe);
+      if (m2) {
+        const mins = toMin(m2[1], m2[2], m2[3], m2[2] != null);
+        if (mins != null) return mins;
+      }
+    }
+    return null;
+  }
+
+  function isEventOver(ev, now = new Date()) {
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const edate = String(ev?.end_date || "");
+    if (edate < todayStr) return true;
+    if (edate > todayStr) return false;
+    const endMin = parseEventEndMinutes(ev);
+    if (endMin != null && now.getHours() * 60 + now.getMinutes() >= endMin) return true;
+    return false;
+  }
+
   function fmtEventRange(ev) {
-    return ev.start_date === ev.end_date
-      ? niceDate(ev.start_date)
-      : `${niceDate(ev.start_date)} – ${niceDate(ev.end_date)}`;
+    const datePart =
+      ev.start_date === ev.end_date
+        ? niceDate(ev.start_date)
+        : `${niceDate(ev.start_date)} – ${niceDate(ev.end_date)}`;
+    const st = ev.start_time ? fmtClock12(ev.start_time) : "";
+    const et = ev.end_time ? fmtClock12(ev.end_time) : "";
+    if (st && et) return `${datePart}  ·  ${st} to ${et}`;
+    if (st) return `${datePart}  ·  from ${st}`;
+    if (et) return `${datePart}  ·  until ${et}`;
+    return datePart;
   }
 
   let toastT = null;
@@ -410,6 +475,19 @@
       renderTimers();
     }
   }, 250);
+
+  // Automatically hide Today blocked-event banners the moment their end time passes
+  setInterval(() => {
+    if (state.view === "today" && state.briefing?.today_events?.length) {
+      const curIds = state.briefing.today_events
+        .filter((ev) => !isEventOver(ev))
+        .map((ev) => ev.id)
+        .join(",");
+      if (state._lastActiveTodayEventIds !== undefined && curIds !== state._lastActiveTodayEventIds) {
+        renderCanvas();
+      }
+    }
+  }, 30000);
 
   /* --- Data Loading --- */
   function activeProjects() {
@@ -647,6 +725,8 @@
       !q || `${t.title} ${t.project_slug || ""} ${t.experiment_title || ""}`.toLowerCase().includes(q)
     );
     const rnaCounts = b.rnaseq_counts || {};
+    const activeTodayEvents = (b.today_events || []).filter((ev) => !isEventOver(ev));
+    state._lastActiveTodayEventIds = activeTodayEvents.map((ev) => ev.id).join(",");
 
     canvas.innerHTML = `
       <div class="page-hdr">
@@ -690,9 +770,9 @@
       </div>
 
       ${
-        b.today_events?.length
+        activeTodayEvents.length
           ? `<div class="list-rows">
-              ${b.today_events
+              ${activeTodayEvents
                 .map((ev) => {
                   const cm = EVENT_CAT_META[ev.category] || EVENT_CAT_META.event;
                   return `
@@ -865,7 +945,7 @@
         </div>`;
     }
 
-    const upcomingEvents = state.events.filter((ev) => ev.end_date >= todayDate);
+    const upcomingEvents = state.events.filter((ev) => !isEventOver(ev));
 
     return `
       <div>
@@ -3275,6 +3355,8 @@
       title: "",
       start_date: defDate,
       end_date: defDate,
+      start_time: "",
+      end_time: "",
       category: "event",
       notes: "",
     };
@@ -3290,6 +3372,10 @@
         <div class="field-grid">
           <label class="field">Start Date <input type="date" id="ev-start" value="${esc(ev.start_date)}" required /></label>
           <label class="field">End Date <input type="date" id="ev-end" value="${esc(ev.end_date)}" required /></label>
+        </div>
+        <div class="field-grid">
+          <label class="field">Start Time (optional) <input type="time" id="ev-stime" value="${esc(ev.start_time || "")}" /></label>
+          <label class="field">End Time (optional) <input type="time" id="ev-etime" value="${esc(ev.end_time || "")}" /></label>
         </div>
         <label class="field">Category <select id="ev-cat">${catOpts}</select></label>
         <label class="field">Notes (optional) <input type="text" id="ev-notes" value="${esc(ev.notes || "")}" placeholder="Optional details" /></label>
@@ -3323,6 +3409,8 @@
           title: root.querySelector("#ev-title").value,
           start_date: sIn.value,
           end_date: eIn.value,
+          start_time: root.querySelector("#ev-stime").value,
+          end_time: root.querySelector("#ev-etime").value,
           category: root.querySelector("#ev-cat").value,
           notes: root.querySelector("#ev-notes").value,
         };

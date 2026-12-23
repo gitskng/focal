@@ -700,3 +700,22 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env, monkeypatc
     all_t = client.get("/api/tasks?scope=all").json()
     hit_t = [t for t in all_t if t["title"] == "Off-VPN cloud task"]
     assert len(hit_t) == 1 and hit_t[0]["status"] == "done"
+
+    # Timed & notes-range events expire from Today once past their end time
+    today_s = db.today_iso()
+    ev_past_notes = client.post(
+        "/api/events",
+        json={"title": "Morning Lesson", "start_date": today_s, "end_date": today_s, "notes": "12:00AM to 12:01AM"},
+    ).json()
+    ev_past_time = client.post(
+        "/api/events",
+        json={"title": "Early Slot", "start_date": today_s, "end_date": today_s, "start_time": "00:00", "end_time": "00:01"},
+    ).json()
+    ev_future = client.post(
+        "/api/events",
+        json={"title": "Late Slot", "start_date": today_s, "end_date": today_s, "start_time": "23:58", "end_time": "23:59"},
+    ).json()
+    b_ev_ids = [e["id"] for e in client.get("/api/briefing").json()["today_events"]]
+    assert ev_past_notes["id"] not in b_ev_ids
+    assert ev_past_time["id"] not in b_ev_ids
+    assert ev_future["id"] in b_ev_ids

@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, cloud_sync, db, markdown_sop, sync
 
-APP_VERSION = "0.7.5"
+APP_VERSION = "0.7.6"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -1011,6 +1011,8 @@ async def api_create_event(request: Request):
             title=str(body.get("title") or ""),
             start_date=sdate,
             end_date=body.get("end_date") or sdate,
+            start_time=str(body.get("start_time") or ""),
+            end_time=str(body.get("end_time") or ""),
             category=str(body.get("category") or "event"),
             notes=str(body.get("notes") or ""),
         )
