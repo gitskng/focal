@@ -846,6 +846,7 @@
           <h2>Tasks</h2>
           <span class="section-cnt">${filteredTasks.length}</span>
           <div class="spacer"></div>
+          <button type="button" class="ghost-btn" id="btn-today-dissect-upload">Upload Dissection Record</button>
           <div class="seg-group">
             ${[
               ["today", "Today"],
@@ -878,6 +879,7 @@
     canvas.querySelector("#card-add-task").addEventListener("click", () => openTaskSheet());
     canvas.querySelector("#card-open-lcm").addEventListener("click", () => navigate("lcm"));
     canvas.querySelector("#card-stamp-exp").addEventListener("click", () => openStampSheet());
+    canvas.querySelector("#btn-today-dissect-upload").addEventListener("click", () => openDissectionRecordSheet());
 
     canvas.querySelectorAll("[data-scope]").forEach((btn) =>
       btn.addEventListener("click", async () => {
@@ -1085,6 +1087,7 @@
           }
           <div class="modal-btns">
             <button type="button" class="ghost-btn" id="cal-block-here" style="margin-right:auto">⊘ Block Dates…</button>
+            <button type="button" class="ghost-btn" id="cal-dissect-here">Upload Dissection…</button>
             <button type="button" class="primary-btn" id="cal-add-here">+ New Task on ${esc(iso)}</button>
           </div>`,
           (root) => {
@@ -1106,6 +1109,10 @@
             root.querySelector("#cal-block-here").addEventListener("click", () => {
               closeSheet();
               openEventSheet(null, iso);
+            });
+            root.querySelector("#cal-dissect-here").addEventListener("click", () => {
+              closeSheet();
+              openDissectionRecordSheet(iso);
             });
             root.querySelectorAll("[data-day-chk]").forEach((chk) =>
               chk.addEventListener("change", async () => {
@@ -1135,6 +1142,12 @@
     );
   }
 
+  function inferTaskSampleCount(task) {
+    const txt = `${task?.title || ""}\n${task?.notes || ""}`;
+    const m = txt.match(/\b(\d+)\s*(?:tubes?|samples?)\b/i);
+    return m ? Math.max(1, Number(m[1])) : null;
+  }
+
   function renderTaskRow(t, todayDate) {
     const subParts = [];
     if (state.taskScope !== "today" && !t.rolled_over) subParts.push(niceDate(t.scheduled_date));
@@ -1144,13 +1157,35 @@
     if (t.experiment_title) subParts.push(t.experiment_title);
     if (t.rolled_over) subParts.push(`Carried over from ${t.scheduled_date}`);
 
+    const noteLines = String(t.notes || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const firstNote = noteLines[0] || "";
+    const extraLines = noteLines.slice(1);
+    const stripOnlyCount = extraLines.filter((l) => l.startsWith("[")).length;
+    const detailLabel = stripOnlyCount
+      ? `Show strip & tube list (${stripOnlyCount} ${stripOnlyCount === 1 ? "strip" : "strips"})`
+      : `Show details (${extraLines.length} ${extraLines.length === 1 ? "line" : "lines"})`;
+
     const conflicts = t.status !== "done" && t.status !== "skipped" ? eventsOnDate(t.scheduled_date) : [];
     return `
-      <div class="list-row ${t.status === "done" ? "done" : ""}" data-tid="${t.id}">
-        <input type="checkbox" class="row-check" data-tact="toggle" ${t.status === "done" ? "checked" : ""} />
+      <div class="list-row ${t.status === "done" ? "done" : ""}" style="align-items:flex-start" data-tid="${t.id}">
+        <input type="checkbox" class="row-check" style="margin-top:3px" data-tact="toggle" ${t.status === "done" ? "checked" : ""} />
         <div class="row-main">
           <div class="row-title">${esc(t.title)}</div>
           <div class="row-sub">${esc(subParts.join("  ·  "))}</div>
+          ${firstNote ? `<div class="row-sub" style="margin-top:3px;color:var(--fg);opacity:0.86">${esc(firstNote)}</div>` : ""}
+          ${
+            extraLines.length
+              ? `<details style="margin-top:5px;font-size:12px">
+                  <summary style="cursor:pointer;color:var(--accent);font-weight:550;user-select:none">${esc(detailLabel)}</summary>
+                  <div style="margin-top:5px;padding:7px 9px;border-radius:8px;background:var(--sidebar);display:flex;flex-direction:column;gap:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.45">
+                    ${extraLines.map((ln) => `<div>${esc(ln)}</div>`).join("")}
+                  </div>
+                </details>`
+              : ""
+          }
         </div>
         ${conflicts.length ? `<span class="chip rose" title="Blocked: ${esc(conflicts.map((c) => c.title).join(", "))}">⊘ Blocked</span>` : ""}
         ${t.rolled_over ? `<span class="chip amber">Carried over</span>` : ""}
@@ -1168,7 +1203,7 @@
         const actEl = e.target.closest("[data-tact]");
         if (!actEl) return;
         const tid = Number(row.dataset.tid);
-        const task = state.tasks.find((x) => x.id === tid);
+        const task = state.tasks.find((x) => x.id === tid) || state.allTasks.find((x) => x.id === tid);
         if (!task) return;
         const act = actEl.dataset.tact;
         if (act === "toggle") {
@@ -1180,7 +1215,13 @@
         } else if (act === "sop") {
           const slug = actEl.dataset.sop;
           await loadProtocolDetail(slug, true);
-          if (!state.currentRun) {
+          const inferredN = inferTaskSampleCount(task);
+          const taskRun = (state.protocolRuns || []).find((r) => r.status === "active" && Number(r.task_id) === task.id);
+          if (taskRun) {
+            state.currentRun = taskRun;
+            state.previewCalc.samples = taskRun.sample_count;
+            renderCanvas();
+          } else if (!state.currentRun || (state.currentRun.task_id && Number(state.currentRun.task_id) !== task.id)) {
             state.currentRun = await api("/api/runs", {
               method: "POST",
               body: {
@@ -1189,8 +1230,10 @@
                 experiment_id: task.experiment_id,
                 project_slug: task.project_slug,
                 batch_id: task.experiment_batch || "",
+                sample_count: inferredN || 8,
               },
             });
+            state.previewCalc.samples = state.currentRun.sample_count;
             await loadAll();
           }
         } else if (act === "edit") {
@@ -1234,6 +1277,8 @@
               ? `${totalQueuedBlocks} ${totalQueuedBlocks === 1 ? "patient" : "patients"} · ${totalQueuedCaps} ${totalQueuedCaps === 1 ? "capture" : "captures"}`
               : "0 queued"
           }</span>
+          <div class="spacer"></div>
+          <button type="button" class="ghost-btn" id="btn-exp-dissect-upload">Upload Dissection Record</button>
         </div>
         ${
           !dqGroups.length
@@ -1365,6 +1410,7 @@
     `;
 
     canvas.querySelector("#btn-tpl-sheet").addEventListener("click", openTemplatesSheet);
+    canvas.querySelector("#btn-exp-dissect-upload").addEventListener("click", () => openDissectionRecordSheet());
 
     canvas.querySelectorAll("[data-dq-jump]").forEach((btn) =>
       btn.addEventListener("click", () =>
@@ -3039,16 +3085,39 @@
 
       ${
         run
-          ? `<div class="sop-calc-card" style="padding:13px 15px;background:var(--tint);border-color:var(--ring)">
+          ? (() => {
+              const linkedTask = run.task_id ? state.allTasks.find((t) => Number(t.id) === Number(run.task_id)) : null;
+              const manifestLines = linkedTask
+                ? String(linkedTask.notes || "")
+                    .split(/\r?\n/)
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                : [];
+              return `<div class="sop-calc-card" style="padding:13px 15px;background:var(--tint);border-color:var(--ring)">
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                 <span class="live-dot"></span>
                 <strong style="color:var(--fg)">Active Bench Run #${run.id}</strong>
-                <span class="muted">${checked.size} of ${p.step_count} steps</span>
+                <span class="muted">${checked.size} of ${p.step_count} steps · N=${run.sample_count} samples</span>
                 <div class="spacer"></div>
                 <input type="text" class="text-in" id="run-batch" value="${esc(run.batch_id)}" placeholder="Batch ID" style="width:120px;min-height:30px;padding:3px 8px" />
               </div>
+              ${
+                manifestLines.length
+                  ? `<details style="margin-top:9px;font-size:12px">
+                      <summary style="cursor:pointer;color:var(--accent);font-weight:550;user-select:none">Dissected Sample Manifest — ${esc(manifestLines[0])}</summary>
+                      ${
+                        manifestLines.length > 1
+                          ? `<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--paper);display:flex;flex-direction:column;gap:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.45">
+                              ${manifestLines.slice(1).map((ln) => `<div>${esc(ln)}</div>`).join("")}
+                            </div>`
+                          : ""
+                      }
+                    </details>`
+                  : ""
+              }
               <textarea class="text-in" id="run-notes" rows="2" placeholder="Run deviations, reagent lots, or observations (auto-saved)…" style="width:100%;margin-top:10px">${esc(run.deviation_notes)}</textarea>
-            </div>`
+            </div>`;
+            })()
           : ""
       }
 
@@ -3229,8 +3298,13 @@
         </div>
         <div id="tk-conflict" class="conflict-banner" hidden></div>
         <label class="field">Linked Protocol <select id="tk-sop">${sopOpts}</select></label>
-        <label class="field">Notes <input type="text" id="tk-notes" value="${esc(t.notes || "")}" placeholder="Optional note" /></label>
+        <label class="field">Notes <textarea id="tk-notes" rows="3" placeholder="Optional note or sample list">${esc(t.notes || "")}</textarea></label>
         <div class="modal-btns">
+          ${
+            !isEdit
+              ? `<button type="button" class="ghost-btn" id="tk-from-dissect" style="margin-right:auto">Upload Dissection Record…</button>`
+              : ""
+          }
           <button type="button" class="ghost-btn" id="tk-cancel">Cancel</button>
           <button type="submit" class="primary-btn">${isEdit ? "Save" : "Add Task"}</button>
         </div>
@@ -3250,6 +3324,11 @@
       dateIn.addEventListener("change", checkTaskConflict);
       checkTaskConflict();
 
+      root.querySelector("#tk-from-dissect")?.addEventListener("click", () => {
+        const curDate = dateIn.value || todayIso();
+        closeSheet();
+        openDissectionRecordSheet(curDate);
+      });
       root.querySelector("#tk-cancel").addEventListener("click", closeSheet);
       root.querySelector("#f-task").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -3267,6 +3346,210 @@
         closeSheet();
         toast(isEdit ? "Task updated" : "Task added");
         await loadAll();
+      });
+    });
+  }
+
+  function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function defaultSmart3SeqLmdSlug() {
+    const exact = state.protocols.find((p) => p.slug === "smart_3seq2_lmd_tissue");
+    if (exact) return exact.slug;
+    const hit = state.protocols.find((p) => {
+      const h = `${p.slug} ${p.title}`.toLowerCase();
+      return h.includes("smart") && h.includes("3seq") && (h.includes("microdissect") || h.includes("lmd") || h.includes("tissue"));
+    });
+    return hit ? hit.slug : (state.protocols.find((p) => `${p.slug} ${p.title}`.toLowerCase().includes("3seq"))?.slug || "");
+  }
+
+  function openDissectionRecordSheet(defaultDate = null) {
+    const initDate = defaultDate || todayIso();
+    const defSop = defaultSmart3SeqLmdSlug();
+    const projOpts =
+      `<option value="">Auto-detect / None</option>` +
+      activeProjects()
+        .map((p) => `<option value="${esc(p.slug)}">${esc(p.name)}</option>`)
+        .join("");
+    const sopOpts =
+      `<option value="">None</option>` +
+      state.protocols
+        .map((p) => `<option value="${esc(p.slug)}" ${p.slug === defSop ? "selected" : ""}>${esc(p.title)}</option>`)
+        .join("");
+
+    openSheet("Upload Dissection Record → Smart-3SEQ2 Task", `
+      <form id="f-dissect-rec" class="modal-body">
+        <label class="field">Filled Dissection Record (.xlsx or .csv)
+          <input type="file" id="dr-file" accept=".xlsx,.csv,.tsv" required />
+        </label>
+        <div id="dr-preview" class="input-card" style="padding:11px 13px;font-size:12.5px;color:var(--mute)">
+          Select a filled LCM dissection record sheet to parse filled strips &amp; tubes and create a <strong>Smart-3SEQ2 — Microdissected Tissue</strong> bench task.
+        </div>
+        <div class="field-grid">
+          <label class="field">Scheduled Date <input type="date" id="dr-date" value="${esc(initDate)}" required /></label>
+          <label class="field">Time (optional) <input type="time" id="dr-time" value="" /></label>
+          <label class="field">Duration (min) <input type="number" id="dr-dur" min="5" step="5" value="180" /></label>
+          <label class="field">Project <select id="dr-proj">${projOpts}</select></label>
+        </div>
+        <div id="dr-conflict" class="conflict-banner" hidden></div>
+        <label class="field">Linked Protocol <select id="dr-sop">${sopOpts}</select></label>
+        <label class="field">Bench Task Title
+          <input type="text" id="dr-title" value="Smart-3SEQ2 — Microdissected Tissue" required />
+        </label>
+        <label class="field">Samples &amp; Strip Manifest
+          <textarea id="dr-notes" rows="4" placeholder="Auto-filled from uploaded dissection record…"></textarea>
+        </label>
+        <label id="dr-q-wrap" style="display:none;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;padding:6px 10px;border-radius:9px;background:var(--sidebar)">
+          <input type="checkbox" id="dr-deduct-q" />
+          <span id="dr-q-lbl">Also deduct matched captures from Dissection Queue</span>
+        </label>
+        <div class="modal-btns">
+          <button type="button" class="ghost-btn" id="dr-cancel">Cancel</button>
+          <button type="submit" class="primary-btn" id="dr-submit" disabled>Create Bench Task</button>
+        </div>
+      </form>
+    `, (root) => {
+      let cachedB64 = "";
+      let cachedFilename = "";
+
+      const fileIn = root.querySelector("#dr-file");
+      const previewEl = root.querySelector("#dr-preview");
+      const dateIn = root.querySelector("#dr-date");
+      const confBox = root.querySelector("#dr-conflict");
+      const projSel = root.querySelector("#dr-proj");
+      const sopSel = root.querySelector("#dr-sop");
+      const titleIn = root.querySelector("#dr-title");
+      const notesIn = root.querySelector("#dr-notes");
+      const durIn = root.querySelector("#dr-dur");
+      const qWrap = root.querySelector("#dr-q-wrap");
+      const qChk = root.querySelector("#dr-deduct-q");
+      const qLbl = root.querySelector("#dr-q-lbl");
+      const subBtn = root.querySelector("#dr-submit");
+
+      const checkConflict = () => {
+        const hits = eventsOnDate(dateIn.value);
+        if (hits.length) {
+          confBox.hidden = false;
+          confBox.textContent = `⊘ Blocked date: ${hits.map((h) => `${h.title} (${fmtEventRange(h)})`).join(", ")}`;
+        } else {
+          confBox.hidden = true;
+        }
+      };
+      dateIn.addEventListener("change", checkConflict);
+      checkConflict();
+
+      fileIn.addEventListener("change", async () => {
+        const file = fileIn.files?.[0];
+        cachedB64 = "";
+        cachedFilename = "";
+        subBtn.disabled = true;
+        qWrap.style.display = "none";
+        qChk.checked = false;
+        if (!file) return;
+
+        previewEl.innerHTML = `<span class="muted">Parsing <strong>${esc(file.name)}</strong>…</span>`;
+        try {
+          const b64 = arrayBufferToBase64(await file.arrayBuffer());
+          const parsed = await api("/api/dissection-records/parse", {
+            method: "POST",
+            body: { filename: file.name, data_b64: b64 },
+          });
+          cachedB64 = b64;
+          cachedFilename = file.name;
+          subBtn.disabled = false;
+
+          titleIn.value = parsed.suggested_title || "Smart-3SEQ2 — Microdissected Tissue";
+          notesIn.value = parsed.suggested_notes || "";
+          if (parsed.suggested_duration_min) durIn.value = parsed.suggested_duration_min;
+          if (parsed.detected_project_slug && Array.from(projSel.options).some((o) => o.value === parsed.detected_project_slug)) {
+            projSel.value = parsed.detected_project_slug;
+          }
+          if (parsed.protocol_slug && Array.from(sopSel.options).some((o) => o.value === parsed.protocol_slug)) {
+            sopSel.value = parsed.protocol_slug;
+          }
+
+          if (parsed.matched_queue_captures > 0) {
+            qWrap.style.display = "flex";
+            qLbl.textContent = `Also deduct matched captures from Dissection Queue (${parsed.matched_queue_captures} queued ${parsed.matched_queue_captures === 1 ? "capture" : "captures"} across ${parsed.matched_queue_patients} ${parsed.matched_queue_patients === 1 ? "patient" : "patients"})`;
+          }
+
+          const srcText = (parsed.source_groups || [])
+            .map((g) => `${g.sample_source} (${(g.targets || []).map((t) => `${t.count} ${t.short}`).join(", ")})`)
+            .join(" · ");
+          const tubeRowsHtml = (parsed.tubes || [])
+            .map(
+              (tb) => `<tr>
+                <td>${esc(tb.strip_label)}</td>
+                <td><code>${esc(tb.tube_order)}${tb.tube_number ? `#${esc(tb.tube_number)}` : ""}</code></td>
+                <td><strong>${esc(tb.sample_id)}</strong></td>
+                <td style="text-align:right">${tb.area ? Number(tb.area).toLocaleString() : "—"}</td>
+                <td class="muted">${esc(tb.remark || "")}</td>
+              </tr>`
+            )
+            .join("");
+
+          previewEl.innerHTML = `
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;color:var(--fg)">
+              <span class="chip blue">${parsed.tube_count} ${parsed.tube_count === 1 ? "tube" : "tubes"}</span>
+              <span class="chip">${parsed.strip_count} ${parsed.strip_count === 1 ? "strip" : "strips"}</span>
+              <span class="chip">${parsed.source_count} ${parsed.source_count === 1 ? "source" : "sources"}</span>
+              ${parsed.detected_project_name ? `<span class="chip green">${esc(parsed.detected_project_name)}</span>` : ""}
+            </div>
+            <div style="margin-top:8px;color:var(--fg);line-height:1.45">${esc(srcText)}</div>
+            <details style="margin-top:8px">
+              <summary style="cursor:pointer;color:var(--accent);font-weight:550">Preview all ${parsed.tube_count} filled tubes</summary>
+              <div class="table-card" style="margin-top:6px;max-height:210px;overflow:auto">
+                <table class="clean-table" style="font-size:12px">
+                  <thead><tr><th>Strip</th><th>Tube</th><th>Sample ID</th><th style="text-align:right">Area (µm²)</th><th>Remark</th></tr></thead>
+                  <tbody>${tubeRowsHtml}</tbody>
+                </table>
+              </div>
+            </details>
+          `;
+        } catch (err) {
+          previewEl.innerHTML = `<span style="color:var(--rose)">${esc(err.message || "Could not parse dissection record")}</span>`;
+        }
+      });
+
+      root.querySelector("#dr-cancel").addEventListener("click", closeSheet);
+      root.querySelector("#f-dissect-rec").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!cachedB64) return;
+        subBtn.disabled = true;
+        subBtn.textContent = "Creating…";
+        try {
+          const out = await api("/api/dissection-records/import", {
+            method: "POST",
+            body: {
+              filename: cachedFilename,
+              data_b64: cachedB64,
+              scheduled_date: dateIn.value,
+              start_time: root.querySelector("#dr-time").value,
+              duration_min: Number(durIn.value || 180),
+              project_slug: projSel.value || null,
+              protocol_slug: sopSel.value,
+              title: titleIn.value,
+              notes: notesIn.value,
+              deduct_dissection_queue: qChk.checked,
+            },
+          });
+          closeSheet();
+          const nTubes = out?.parsed?.tube_count || "";
+          const qMsg = out?.deducted_queue_patients ? ` · updated ${out.deducted_queue_patients} queued patients` : "";
+          toast(`Created Smart-3SEQ2 bench task${nTubes ? ` (${nTubes} tubes)` : ""}${qMsg}`);
+          await loadAll();
+        } catch (err) {
+          subBtn.disabled = false;
+          subBtn.textContent = "Create Bench Task";
+          toast(err.message || "Failed to create bench task");
+        }
       });
     });
   }

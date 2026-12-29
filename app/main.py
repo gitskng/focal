@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, cloud_sync, db, markdown_sop, sync
 
-APP_VERSION = "0.7.6"
+APP_VERSION = "0.7.7"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -995,6 +995,52 @@ async def api_update_task(task_id: int, request: Request):
 def api_delete_task(task_id: int):
     db.delete_task(task_id)
     return {"ok": True}
+
+
+@app.post("/api/dissection-records/parse")
+async def api_parse_dissection_record(request: Request, filename: str = ""):
+    ct = (request.headers.get("content-type") or "").lower()
+    try:
+        if "application/json" in ct:
+            body = await request.json()
+            fname = str(body.get("filename") or filename or "")
+            raw = (
+                base64.b64decode(str(body["data_b64"]))
+                if body.get("data_b64")
+                else str(body.get("csv_text") or "").encode("utf-8")
+            )
+        else:
+            fname = filename or request.headers.get("x-filename", "")
+            raw = await request.body()
+        return sync.parse_dissection_record(data=raw, filename=fname)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.post("/api/dissection-records/import")
+async def api_import_dissection_record(request: Request):
+    body = await request.json()
+    try:
+        fname = str(body.get("filename") or "")
+        raw = (
+            base64.b64decode(str(body["data_b64"]))
+            if body.get("data_b64")
+            else str(body.get("csv_text") or "").encode("utf-8")
+        )
+        return sync.import_dissection_record_task(
+            data=raw,
+            filename=fname,
+            scheduled_date=body.get("scheduled_date") or db.today_iso(),
+            start_time=str(body.get("start_time") or ""),
+            duration_min=int(body.get("duration_min") or 180),
+            title=str(body.get("title") or ""),
+            project_slug=body.get("project_slug") if "project_slug" in body else None,
+            protocol_slug=body.get("protocol_slug") if "protocol_slug" in body else None,
+            notes=body.get("notes") if "notes" in body else None,
+            deduct_dissection_queue=bool(body.get("deduct_dissection_queue", False)),
+        )
+    except Exception as exc:
+        raise _handle_err(exc)
 
 
 @app.get("/api/events")

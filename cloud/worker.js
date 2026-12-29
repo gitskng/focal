@@ -3,9 +3,10 @@
 // Timer, and Lab Memo off-VPN while keeping Projects physically air-gapped on campus.
 
 import { scryptSync, timingSafeEqual, randomBytes, createHash } from "node:crypto";
+import { inflateRawSync } from "node:zlib";
 import { ASSETS } from "./assets.js";
 
-const APP_VERSION = "0.7.6";
+const APP_VERSION = "0.7.7";
 const SHELL_VERSION = 3;
 const SESSION_COOKIE = "focal_session";
 
@@ -830,6 +831,435 @@ function applyMutationOp(st, op, nextIdFn) {
   return null;
 }
 
+function xmlUnescape(s) {
+  return String(s || "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&amp;/g, "&");
+}
+
+function readZipEntries(buf) {
+  // Locate End of Central Directory (0x06054b50) from end of buffer
+  let eocd = -1;
+  const minPos = Math.max(0, buf.length - 65558);
+  for (let i = buf.length - 22; i >= minPos; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("Invalid .xlsx archive");
+  const totalEntries = buf.readUInt16LE(eocd + 10);
+  let cdPos = buf.readUInt32LE(eocd + 16);
+  const out = new Map();
+  for (let n = 0; n < totalEntries && cdPos + 46 <= buf.length; n++) {
+    if (buf.readUInt32LE(cdPos) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(cdPos + 10);
+    const compSize = buf.readUInt32LE(cdPos + 20);
+    const nameLen = buf.readUInt16LE(cdPos + 28);
+    const extraLen = buf.readUInt16LE(cdPos + 30);
+    const commentLen = buf.readUInt16LE(cdPos + 32);
+    const localOff = buf.readUInt32LE(cdPos + 42);
+    const name = buf.subarray(cdPos + 46, cdPos + 46 + nameLen).toString("utf-8");
+    cdPos += 46 + nameLen + extraLen + commentLen;
+    if (localOff + 30 > buf.length || buf.readUInt32LE(localOff) !== 0x04034b50) continue;
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtraLen = buf.readUInt16LE(localOff + 28);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const rawSlice = buf.subarray(dataStart, dataStart + compSize);
+    if (method === 0) out.set(name, rawSlice);
+    else if (method === 8) out.set(name, inflateRawSync(rawSlice));
+  }
+  return out;
+}
+
+function xlsxBufferToSheetMatrices(buf) {
+  const entries = readZipEntries(buf);
+  const shared = [];
+  if (entries.has("xl/sharedStrings.xml")) {
+    const ssXml = entries.get("xl/sharedStrings.xml").toString("utf-8");
+    for (const siMatch of ssXml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)) {
+      let txt = "";
+      for (const tMatch of siMatch[1].matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)) {
+        txt += xmlUnescape(tMatch[1]);
+      }
+      shared.push(txt);
+    }
+  }
+  const sheetNames = Array.from(entries.keys())
+    .filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/.test(k))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+  const colIdx = (ref) => {
+    const letters = String(ref || "A1").replace(/[^A-Za-z]/g, "").toUpperCase();
+    let n = 0;
+    for (let i = 0; i < letters.length; i++) n = n * 26 + (letters.charCodeAt(i) - 64);
+    return Math.max(0, n - 1);
+  };
+
+  const matrices = [];
+  for (const sp of sheetNames) {
+    const xml = entries.get(sp).toString("utf-8");
+    const matrix = [];
+    for (const rMatch of xml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
+      const vals = new Map();
+      let maxC = -1;
+      for (const cMatch of rMatch[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+        const attrs = cMatch[1] || "";
+        const inner = cMatch[2] || "";
+        const rAttr = (attrs.match(/\br="([^"]+)"/) || [])[1] || "A1";
+        const tAttr = (attrs.match(/\bt="([^"]+)"/) || [])[1] || "";
+        const ci = colIdx(rAttr);
+        if (ci > maxC) maxC = ci;
+        let val = "";
+        if (tAttr === "inlineStr") {
+          for (const tm of inner.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)) val += xmlUnescape(tm[1]);
+        } else if (tAttr !== "e") {
+          const vm = inner.match(/<v\b[^>]*>([\s\S]*?)<\/v>/);
+          if (vm) {
+            const rawV = xmlUnescape(vm[1]).trim();
+            val = tAttr === "s" ? (shared[Number(rawV)] ?? "") : rawV;
+          }
+        }
+        vals.set(ci, String(val).trim());
+      }
+      if (maxC >= 0) {
+        const row = [];
+        for (let i = 0; i <= maxC; i++) row.push(vals.get(i) || "");
+        matrix.push(row);
+      }
+    }
+    matrices.push(matrix);
+  }
+  return matrices;
+}
+
+function parseCsvToMatrix(text) {
+  const clean = String(text || "").replace(/^\uFEFF/, "");
+  const firstLine = clean.split(/\r?\n/)[0] || "";
+  const delim = firstLine.includes("\t") && !firstLine.includes(",") ? "\t" : ",";
+  return clean
+    .split(/\r?\n/)
+    .filter((ln) => ln.trim().length > 0)
+    .map((ln) => ln.split(delim).map((c) => c.trim().replace(/^"|"$/g, "")));
+}
+
+function parseDissectionRecordLite(buf, filename, st) {
+  if (!buf || !buf.length) throw new Error("Uploaded dissection record is empty");
+  const placeholderSrcRe = /^(?:0|\d+_sample_source|sample[_\s]*source)$/i;
+  const placeholderTgtRe = /^(?:0|\d+_target_section|target[_\s]*section)$/i;
+  const placeholderTnumRe = /^(?:0|\d+_tube_number)$/i;
+  const defaultStripRe = /^(\d+)_strip_label$/i;
+  const defaultRemarkRe = /^remark\s*\d+$/i;
+
+  const normStrip = (raw, idx) => {
+    const s = String(raw || "").trim();
+    const m = s.match(defaultStripRe);
+    return m ? `Strip ${Number(m[1])}` : (s || `Strip ${idx}`);
+  };
+  const normTnum = (raw) => {
+    const s = String(raw || "").trim();
+    if (!s || placeholderTnumRe.test(s)) return "";
+    const n = Number(s);
+    return Number.isFinite(n) && Number.isInteger(n) && n > 0 ? String(n) : s;
+  };
+  const canonComp = (raw) => {
+    const u = String(raw || "").trim().toUpperCase();
+    if (u === "STROMA" || u === "STROMAL" || u === "IMMUNE") return "STROMAL";
+    if (u === "EPI" || u === "EPITHELIUM" || u === "EPITHELIAL") return "EPITHELIAL";
+    if (u === "SMG" || u === "GLAND" || u === "SEROMUCOGLAND" || u === "SEROMUCOUS") return "SEROMUCOGLAND";
+    return u;
+  };
+  const shortComp = (raw) => {
+    const u = String(raw || "").trim().toUpperCase();
+    if (u === "EPITHELIAL" || u === "EPITHELIUM") return "EPI";
+    if (u === "SEROMUCOGLAND" || u === "SEROMUCOUS") return "SMG";
+    if (u === "STROMAL") return "STROMA";
+    return u || "ROI";
+  };
+
+  const isXlsx =
+    String(filename || "").toLowerCase().endsWith(".xlsx") ||
+    (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04);
+  const matrices = isXlsx ? xlsxBufferToSheetMatrices(buf) : [parseCsvToMatrix(buf.toString("utf-8"))];
+
+  let tubes = [];
+  for (const mat of matrices) {
+    const starts = [];
+    mat.forEach((r, idx) => {
+      if (r[0] && r[0].trim().toLowerCase() === "strip label") starts.push(idx);
+    });
+    if (!starts.length) continue;
+    for (let sIdx = 0; sIdx < starts.length; sIdx++) {
+      const sRow = starts[sIdx];
+      const eRow = sIdx + 1 < starts.length ? starts[sIdx + 1] : mat.length;
+      const stripLabel = normStrip(mat[sRow][1] || "", sIdx + 1);
+      let sources = Array(8).fill("");
+      let targets = Array(8).fill("");
+      let letters = "ABCDEFGH".split("");
+      let tnums = Array(8).fill("");
+      let totAreas = Array(8).fill(null);
+      const fragSums = Array(8).fill(0);
+      const fragCounts = Array(8).fill(0);
+      let remarks = Array(8).fill("");
+
+      for (let ri = sRow + 1; ri < eRow; ri++) {
+        const r = mat[ri] || [];
+        if (!r.length) continue;
+        const key = String(r[0] || "").trim().toLowerCase();
+        const cells = Array.from({ length: 8 }, (_, c) => String(r[c + 1] || "").trim());
+        if (key === "sample source") sources = cells;
+        else if (key === "target section") targets = cells;
+        else if (key === "tube") letters = cells.map((v, i) => v || "ABCDEFGH"[i]);
+        else if (key === "tube number") tnums = cells;
+        else if (key === "total fragment area") {
+          totAreas = cells.map((v) => (v !== "" && Number.isFinite(Number(v)) ? Number(v) : null));
+        } else if (/^\d+$/.test(key)) {
+          cells.forEach((v, i) => {
+            const fv = v !== "" ? Number(v) : NaN;
+            if (Number.isFinite(fv) && fv > 0) {
+              fragSums[i] += fv;
+              fragCounts[i] += 1;
+            }
+          });
+        } else if (key === "remark" || key === "remarks") remarks = cells;
+      }
+
+      for (let i = 0; i < 8; i++) {
+        let src = sources[i];
+        let tgt = targets[i];
+        if (placeholderSrcRe.test(src)) src = "";
+        if (placeholderTgtRe.test(tgt)) tgt = "";
+        if (!src) continue;
+        const rawArea = totAreas[i] != null && totAreas[i] > 0 ? totAreas[i] : (fragSums[i] > 0 ? fragSums[i] : 0);
+        const area = Number.isInteger(rawArea) ? rawArea : Math.round(rawArea * 10) / 10;
+        const remark = defaultRemarkRe.test(remarks[i]) ? "" : remarks[i];
+        tubes.push({
+          strip_index: sIdx + 1,
+          strip_label: stripLabel,
+          tube_order: letters[i] || "ABCDEFGH"[i],
+          tube_number: normTnum(tnums[i]),
+          sample_source: src,
+          target_section: tgt,
+          sample_id: tgt ? `${src}_${tgt}` : src,
+          area,
+          fragments: fragCounts[i] || (area ? 1 : 0),
+          remark,
+        });
+      }
+    }
+    if (tubes.length) break;
+  }
+
+  if (!tubes.length) {
+    for (const mat of matrices) {
+      if (!mat.length) continue;
+      const hdrs = mat[0].map((h) => String(h || "").trim().toLowerCase());
+      const srcCol = hdrs.findIndex((h) => ["sample source", "sample_source", "block_id", "sample_block"].includes(h));
+      if (srcCol < 0) continue;
+      const tgtCol = hdrs.findIndex((h) => ["target section", "target_section", "compartment", "dissection_index"].includes(h));
+      const stripCol = hdrs.findIndex((h) => ["strip label", "strip_label", "strip"].includes(h));
+      const ordCol = hdrs.findIndex((h) => ["tube order", "tube_order", "tube"].includes(h));
+      const numCol = hdrs.findIndex((h) => ["tube number", "tube_number"].includes(h));
+      const areaCol = hdrs.findIndex((h) => ["total fragment area", "total_fragment_area", "area"].includes(h));
+      const remCol = hdrs.findIndex((h) => ["remark", "remarks", "notes"].includes(h));
+      let lastStrip = "Strip 1";
+      const stripSeen = new Map();
+      for (const r of mat.slice(1)) {
+        if (stripCol >= 0 && r[stripCol]) lastStrip = normStrip(r[stripCol], stripSeen.size + 1);
+        if (!stripSeen.has(lastStrip)) stripSeen.set(lastStrip, stripSeen.size + 1);
+        let src = String(r[srcCol] || "").trim();
+        let tgt = tgtCol >= 0 ? String(r[tgtCol] || "").trim() : "";
+        if (placeholderSrcRe.test(src)) src = "";
+        if (placeholderTgtRe.test(tgt)) tgt = "";
+        if (!src) continue;
+        const rawArea = areaCol >= 0 && Number.isFinite(Number(r[areaCol])) ? Number(r[areaCol]) : 0;
+        const rawRem = remCol >= 0 ? String(r[remCol] || "").trim() : "";
+        tubes.push({
+          strip_index: stripSeen.get(lastStrip),
+          strip_label: lastStrip,
+          tube_order: ordCol >= 0 ? String(r[ordCol] || "").trim() : "",
+          tube_number: numCol >= 0 ? normTnum(r[numCol]) : "",
+          sample_source: src,
+          target_section: tgt,
+          sample_id: tgt ? `${src}_${tgt}` : src,
+          area: Number.isInteger(rawArea) ? rawArea : Math.round(rawArea * 10) / 10,
+          fragments: rawArea ? 1 : 0,
+          remark: defaultRemarkRe.test(rawRem) ? "" : rawRem,
+        });
+      }
+      if (tubes.length) break;
+    }
+  }
+
+  if (!tubes.length) {
+    throw new Error("No filled dissection tubes found in this sheet (only blank or template placeholder rows)");
+  }
+
+  // Match against synced blocks & open Dissection Queue in Cloud Lite
+  const projNames = new Map();
+  const blockSet = new Map();
+  for (const lib of st.rnaseq_libraries || []) {
+    if (lib.project_slug && lib.block_id) {
+      projNames.set(lib.project_slug, lib.project_name || lib.project_slug.replace(/_/g, " "));
+      blockSet.set(`${lib.project_slug}::${lib.block_id}`, [lib.project_slug, lib.block_id]);
+    }
+  }
+  const openQueues = new Map();
+  for (const bs of st.block_statuses || []) {
+    if (bs.project_slug && bs.block_id) {
+      projNames.set(bs.project_slug, bs.project_name || bs.project_slug.replace(/_/g, " "));
+      const key = `${bs.project_slug}::${bs.block_id}`;
+      blockSet.set(key, [bs.project_slug, bs.block_id]);
+      if (bs.dissection_queue && Object.keys(bs.dissection_queue).length) {
+        openQueues.set(key, bs.dissection_queue);
+      }
+    }
+  }
+  const activeBlocks = Array.from(blockSet.values());
+  const matchSource = (src) => {
+    const sl = src.toLowerCase();
+    const exact = activeBlocks.filter((kb) => kb[1].toLowerCase() === sl);
+    if (exact.length === 1) return exact[0];
+    const suf = activeBlocks.filter((kb) => kb[1].toLowerCase().endsWith(sl));
+    if (suf.length === 1) return suf[0];
+    const sufQ = suf.filter((kb) => openQueues.has(`${kb[0]}::${kb[1]}`));
+    if (sufQ.length === 1) return sufQ[0];
+    return exact[0] || null;
+  };
+
+  const projVotes = new Map();
+  const sourceOrder = [];
+  const sourceTargets = new Map();
+  const sourceMatch = new Map();
+  for (const t of tubes) {
+    const src = t.sample_source;
+    if (!sourceMatch.has(src)) {
+      sourceOrder.push(src);
+      sourceMatch.set(src, matchSource(src));
+      sourceTargets.set(src, []);
+    }
+    const m = sourceMatch.get(src);
+    if (m) projVotes.set(m[0], (projVotes.get(m[0]) || 0) + 1);
+    sourceTargets.get(src).push(t.target_section || "ROI");
+  }
+
+  let detectedProjSlug = "";
+  let bestVotes = 0;
+  for (const [ps, v] of projVotes.entries()) {
+    if (v > bestVotes) {
+      bestVotes = v;
+      detectedProjSlug = ps;
+    }
+  }
+  const detectedProjName = projNames.get(detectedProjSlug) || "";
+
+  const sourceGroups = [];
+  const summaryChunks = [];
+  const queueDeductions = [];
+  let matchedQueueCaptures = 0;
+
+  for (const src of sourceOrder) {
+    const tCounts = new Map();
+    for (const tg of sourceTargets.get(src)) tCounts.set(tg, (tCounts.get(tg) || 0) + 1);
+    const mPair = sourceMatch.get(src);
+    const targetsArr = Array.from(tCounts.entries()).map(([k, v]) => ({ target: k, short: shortComp(k), count: v }));
+    sourceGroups.push({
+      sample_source: src,
+      project_slug: mPair ? mPair[0] : "",
+      matched_block_id: mPair ? mPair[1] : "",
+      tube_count: targetsArr.reduce((a, x) => a + x.count, 0),
+      targets: targetsArr,
+    });
+    summaryChunks.push(`${src} (${targetsArr.map((x) => `${x.count} ${x.short}`).join(", ")})`);
+
+    if (mPair && openQueues.has(`${mPair[0]}::${mPair[1]}`)) {
+      const remQ = { ...openQueues.get(`${mPair[0]}::${mPair[1]}`) };
+      let deductedHere = 0;
+      for (const [rawTg, cnt] of tCounts.entries()) {
+        const canon = canonComp(rawTg);
+        const qKey = remQ[canon] ? canon : (remQ[rawTg.toUpperCase()] ? rawTg.toUpperCase() : "");
+        if (qKey && remQ[qKey] > 0) {
+          const take = Math.min(remQ[qKey], cnt);
+          remQ[qKey] -= take;
+          if (remQ[qKey] <= 0) delete remQ[qKey];
+          deductedHere += take;
+        }
+      }
+      if (deductedHere > 0) {
+        matchedQueueCaptures += deductedHere;
+        queueDeductions.push({
+          project_slug: mPair[0],
+          block_id: mPair[1],
+          sample_source: src,
+          deducted_captures: deductedHere,
+          remaining_queue: remQ,
+        });
+      }
+    }
+  }
+
+  const stripsOrder = [];
+  const byStrip = new Map();
+  for (const t of tubes) {
+    if (!byStrip.has(t.strip_label)) {
+      stripsOrder.push(t.strip_label);
+      byStrip.set(t.strip_label, []);
+    }
+    byStrip.get(t.strip_label).push(t);
+  }
+
+  const prots = Object.values(st.protocols || {});
+  const protHit =
+    prots.find((p) => p.slug === "smart_3seq2_lmd_tissue") ||
+    prots.find((p) => /smart.*3seq/i.test(`${p.slug} ${p.title}`) && /(microdissect|lmd|lcm|tissue)/i.test(`${p.slug} ${p.title}`)) ||
+    prots.find((p) => /smart.*3seq/i.test(`${p.slug} ${p.title}`)) ||
+    { slug: "smart_3seq2_lmd_tissue", title: "Smart-3SEQ2 — Microdissected Tissue" };
+
+  const tubeCount = tubes.length;
+  const stripCount = stripsOrder.length;
+  const sourceCount = sourceOrder.length;
+  const suggestedTitle = `Smart-3SEQ2 — Microdissected Tissue (${tubeCount} ${tubeCount === 1 ? "tube" : "tubes"} · ${stripCount} ${stripCount === 1 ? "strip" : "strips"})`;
+
+  const noteLines = [
+    `Samples (${tubeCount} ${tubeCount === 1 ? "tube" : "tubes"} · ${stripCount} ${stripCount === 1 ? "strip" : "strips"} · ${sourceCount} ${sourceCount === 1 ? "source" : "sources"}): ${summaryChunks.join(", ")}`,
+  ];
+  for (const sl of stripsOrder) {
+    const itemsTxt = byStrip.get(sl).map((t) => {
+      const pos = t.tube_number ? `${t.tube_order}#${t.tube_number}` : t.tube_order;
+      const meta = [];
+      if (t.area) meta.push(`${Number(t.area).toLocaleString("en-US")} µm²`);
+      if (t.remark) meta.push(t.remark);
+      return `${pos} ${t.sample_id}${meta.length ? ` (${meta.join(", ")})` : ""}`;
+    });
+    noteLines.push(`[${sl}] ${itemsTxt.join(" · ")}`);
+  }
+
+  return {
+    filename,
+    tube_count: tubeCount,
+    strip_count: stripCount,
+    source_count: sourceCount,
+    strips: stripsOrder,
+    tubes,
+    source_groups: sourceGroups,
+    detected_project_slug: detectedProjSlug,
+    detected_project_name: detectedProjName,
+    protocol_slug: protHit.slug,
+    protocol_title: protHit.title,
+    suggested_title: suggestedTitle,
+    suggested_duration_min: 180,
+    suggested_notes: noteLines.join("\n"),
+    matched_queue_captures: matchedQueueCaptures,
+    matched_queue_patients: queueDeductions.length,
+    queue_deductions: queueDeductions,
+  };
+}
+
 export class FocalLiteStore {
   constructor(ctx, env) {
     this.ctx = ctx;
@@ -1151,6 +1581,68 @@ export class FocalLiteStore {
         const hit = st.tasks.find((t) => Number(t.id) === tid);
         if (!hit) return jsonResp({ detail: "Task not found" }, 404);
         return textResp(buildIcs(decorateTasks([hit], st.experiments, refToday), `Focal: ${hit.title}`), "text/calendar; charset=utf-8");
+      }
+
+      // Dissection Record (.xlsx / .csv) -> Smart-3SEQ2 Bench Task
+      if (path === "/api/dissection-records/parse" && method === "POST") {
+        const body = await request.json();
+        const fname = String(body.filename || "");
+        const buf = body.data_b64
+          ? Buffer.from(String(body.data_b64), "base64")
+          : Buffer.from(String(body.csv_text || ""), "utf-8");
+        return jsonResp(parseDissectionRecordLite(buf, fname, st));
+      }
+      if (path === "/api/dissection-records/import" && method === "POST") {
+        const body = await request.json();
+        const fname = String(body.filename || "");
+        const buf = body.data_b64
+          ? Buffer.from(String(body.data_b64), "base64")
+          : Buffer.from(String(body.csv_text || ""), "utf-8");
+        const parsed = parseDissectionRecordLite(buf, fname, st);
+        const effProj =
+          "project_slug" in body
+            ? (String(body.project_slug || "").trim() || null)
+            : (parsed.detected_project_slug || null);
+        const effProt =
+          "protocol_slug" in body
+            ? String(body.protocol_slug || "").trim()
+            : parsed.protocol_slug;
+        const effTitle = String(body.title || "").trim() || parsed.suggested_title;
+        const effNotes = "notes" in body && body.notes !== null ? String(body.notes) : parsed.suggested_notes;
+
+        const created = this.recordAndApplyOp(uname, {
+          action: "task.create",
+          payload: {
+            title: effTitle,
+            scheduled_date: body.scheduled_date || refToday,
+            start_time: String(body.start_time || ""),
+            duration_min: Number(body.duration_min || 180),
+            project_slug: effProj,
+            protocol_slug: effProt,
+            notes: effNotes,
+          },
+        });
+        const [decTask] = decorateTasks([created], st.experiments, refToday);
+
+        let deductedPatients = 0;
+        if (body.deduct_dissection_queue && parsed.queue_deductions?.length) {
+          for (const qd of parsed.queue_deductions) {
+            this.recordAndApplyOp(uname, {
+              action: "block.upsert",
+              payload: {
+                project_slug: qd.project_slug,
+                block_id: qd.block_id,
+                dissection_queue: qd.remaining_queue,
+              },
+            });
+            deductedPatients += 1;
+          }
+        }
+        return jsonResp({
+          task: decTask,
+          parsed,
+          deducted_queue_patients: deductedPatients,
+        });
       }
 
       // Events (Blocked Calendar Dates)

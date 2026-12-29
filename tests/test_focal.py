@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import re
 import zipfile
@@ -719,3 +720,99 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env, monkeypatc
     assert ev_past_notes["id"] not in b_ev_ids
     assert ev_past_time["id"] not in b_ev_ids
     assert ev_future["id"] in b_ev_ids
+
+    # Dissection record (.xlsx) -> Smart-3SEQ2 Microdissected Tissue Bench Task
+    def _rows_xlsx(rows: list[list[str]]) -> bytes:
+        return _build_minimal_xlsx([[("str", c) for c in r] for r in rows])
+
+    blank_dissect = _rows_xlsx(
+        [
+            ["Strip Label", "1_Strip_Label", "", ""],
+            ["Sample Source", "", "", ""],
+            ["Target Section", "", "", ""],
+            ["Tube", "A", "B", "C"],
+            ["Tube number", "1", "2", "3"],
+            ["Total Fragment Area", "0", "0", "0"],
+            ["1", "", "", ""],
+            ["Remark", "Remark1", "Remark2", "Remark3"],
+            ["Strip Label", "10_Strip_Label", "", ""],
+            ["Sample Source", "73_Sample_Source", "74_Sample_Source", ""],
+            ["Target Section", "73_Target_Section", "74_Target_Section", ""],
+            ["Tube", "A", "B", ""],
+            ["Tube number", "73_Tube_Number", "74_Tube_Number", ""],
+            ["Total Fragment Area", "73", "74", ""],
+            ["1", "73", "74", ""],
+            ["Remark", "Remark73", "Remark74", ""],
+        ]
+    )
+    bad_dr = client.post(
+        "/api/dissection-records/parse",
+        json={"filename": "blank_template.xlsx", "data_b64": base64.b64encode(blank_dissect).decode("ascii")},
+    )
+    assert bad_dr.status_code == 400
+    assert "No filled dissection tubes" in bad_dr.json()["detail"]
+
+    # Seed a queued block with prefix ID to verify suffix matching (01_02 -> 9900001_02) and STROMA -> STROMAL queue deduction
+    client.post(
+        "/api/rnaseq/libraries",
+        json={"project_slug": "Nasal_Polyp", "sample_id": "990001_lib", "block_id": "9900001_02", "lib_type": "LCM", "compartment": "EPITHELIAL"},
+    )
+    client.put(
+        "/api/rnaseq/blocks",
+        json={"project_slug": "Nasal_Polyp", "block_id": "9900001_02", "dissection_queue": {"EPITHELIAL": 2, "STROMAL": 1}},
+    )
+    client.post(
+        "/api/protocols",
+        json={"slug": "smart_3seq2_lmd_tissue", "content": "---\ntitle: Smart-3SEQ2 — Microdissected Tissue\ncategory: Library Prep\n---\n- [ ] Lyse lids\n"},
+    )
+
+    filled_dissect = _rows_xlsx(
+        [
+            ["Strip Label", "1_Strip_Label", "", "", ""],
+            ["Sample Source", "01_02", "01_02", "01_02", ""],
+            ["Target Section", "EPITHELIAL", "STROMA", "EPITHELIAL", ""],
+            ["Tube", "A", "B", "C", "D"],
+            ["Tube number", "1", "2", "3", "4"],
+            ["Total Fragment Area", "0", "524652", "0", "0"],
+            ["1", "91611", "524652", "310000", ""],
+            ["2", "201106", "", "", ""],
+            ["Remark", "Remark1", "porous", "Remark3", "Remark4"],
+            ["Strip Label", "10_Strip_Label", "", "", ""],
+            ["Sample Source", "73_Sample_Source", "", "", ""],
+            ["Target Section", "73_Target_Section", "", "", ""],
+            ["Tube", "A", "", "", ""],
+            ["Tube number", "73_Tube_Number", "", "", ""],
+            ["Total Fragment Area", "73", "", "", ""],
+            ["Remark", "Remark73", "", "", ""],
+        ]
+    )
+    parsed_dr = client.post(
+        "/api/dissection-records/parse",
+        json={"filename": "2026-12-29_dissection.xlsx", "data_b64": base64.b64encode(filled_dissect).decode("ascii")},
+    ).json()
+    assert parsed_dr["tube_count"] == 3
+    assert parsed_dr["strip_count"] == 1
+    assert parsed_dr["source_count"] == 1
+    assert parsed_dr["detected_project_slug"] == "Nasal_Polyp"
+    assert parsed_dr["protocol_slug"] == "smart_3seq2_lmd_tissue"
+    assert parsed_dr["tubes"][0]["area"] == 292717
+    assert parsed_dr["tubes"][0]["remark"] == ""
+    assert parsed_dr["tubes"][1]["remark"] == "porous"
+    assert parsed_dr["matched_queue_captures"] == 3
+
+    imp_dr = client.post(
+        "/api/dissection-records/import",
+        json={
+            "filename": "2026-12-29_dissection.xlsx",
+            "data_b64": base64.b64encode(filled_dissect).decode("ascii"),
+            "scheduled_date": "2026-12-30",
+            "deduct_dissection_queue": True,
+        },
+    ).json()
+    assert imp_dr["task"]["scheduled_date"] == "2026-12-30"
+    assert imp_dr["task"]["protocol_slug"] == "smart_3seq2_lmd_tissue"
+    assert imp_dr["task"]["project_slug"] == "Nasal_Polyp"
+    assert "3 tubes" in imp_dr["task"]["title"]
+    assert "01_02_STROMA" in imp_dr["task"]["notes"]
+    assert "porous" in imp_dr["task"]["notes"]
+    assert imp_dr["deducted_queue_patients"] == 1

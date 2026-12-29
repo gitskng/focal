@@ -1382,17 +1382,19 @@ RNASEQ_PROJECT_CODE_MAP: dict[str, tuple[str, str]] = {
 }
 
 
-def parse_xlsx_bytes(data: bytes) -> list[dict[str, str]]:
+def _xlsx_sheets_matrices(data: bytes) -> list[list[list[str]]]:
     ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    rel_ns = {"r": "http://schemas.openxmlformats.org/package/2006/relationships"}
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        names = set(zf.namelist())
         shared: list[str] = []
-        if "xl/sharedStrings.xml" in zf.namelist():
+        if "xl/sharedStrings.xml" in names:
             sroot = ET.fromstring(zf.read("xl/sharedStrings.xml"))
             for si in sroot.findall("m:si", ns):
                 shared.append("".join(t.text or "" for t in si.findall(".//m:t", ns)))
 
         date_styles: set[int] = set()
-        if "xl/styles.xml" in zf.namelist():
+        if "xl/styles.xml" in names:
             stroot = ET.fromstring(zf.read("xl/styles.xml"))
             custom_fmts: dict[int, str] = {}
             nf_el = stroot.find("m:numFmts", ns)
@@ -1409,13 +1411,23 @@ def parse_xlsx_bytes(data: bytes) -> list[dict[str, str]]:
                     if nfid in builtin_dates or (any(ch in fcode_clean for ch in ("y", "d")) and "m" in fcode_clean):
                         date_styles.add(idx)
 
-        sheet_name = next(
-            (n for n in sorted(zf.namelist()) if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")),
-            None,
-        )
-        if not sheet_name:
-            return []
-        wroot = ET.fromstring(zf.read(sheet_name))
+        sheet_paths: list[str] = []
+        if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
+            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            rid_map: dict[str, str] = {}
+            for rel in rels_root.findall("r:Relationship", rel_ns):
+                tgt = rel.attrib.get("Target", "").lstrip("/")
+                if not tgt.startswith("xl/"):
+                    tgt = f"xl/{tgt}"
+                rid_map[rel.attrib.get("Id", "")] = tgt
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            r_attr = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+            for sh in wb_root.findall(".//m:sheets/m:sheet", ns):
+                sp = rid_map.get(sh.attrib.get(r_attr, ""), "")
+                if sp in names:
+                    sheet_paths.append(sp)
+        if not sheet_paths:
+            sheet_paths = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
 
         def _col_idx(ref: str) -> int:
             letters = "".join(ch for ch in ref if ch.isalpha()).upper()
@@ -1424,52 +1436,61 @@ def parse_xlsx_bytes(data: bytes) -> list[dict[str, str]]:
                 n = n * 26 + (ord(ch) - 64)
             return n - 1
 
-        matrix: list[list[str]] = []
-        for row_el in wroot.findall(".//m:sheetData/m:row", ns):
-            vals: dict[int, str] = {}
-            max_c = -1
-            for c_el in row_el.findall("m:c", ns):
-                ci = _col_idx(c_el.attrib.get("r", "A1"))
-                max_c = max(max_c, ci)
-                ctype = c_el.attrib.get("t", "")
-                s_idx = int(c_el.attrib.get("s", "-1")) if "s" in c_el.attrib else -1
-                v_el = c_el.find("m:v", ns)
-                is_el = c_el.find("m:is", ns)
-                val = ""
-                if ctype == "s" and v_el is not None and v_el.text is not None:
-                    val = shared[int(v_el.text)]
-                elif ctype == "inlineStr" and is_el is not None:
-                    val = "".join(t.text or "" for t in is_el.findall(".//m:t", ns))
-                elif ctype == "e":
+        matrices: list[list[list[str]]] = []
+        for sp in sheet_paths:
+            wroot = ET.fromstring(zf.read(sp))
+            matrix: list[list[str]] = []
+            for row_el in wroot.findall(".//m:sheetData/m:row", ns):
+                vals: dict[int, str] = {}
+                max_c = -1
+                for c_el in row_el.findall("m:c", ns):
+                    ci = _col_idx(c_el.attrib.get("r", "A1"))
+                    max_c = max(max_c, ci)
+                    ctype = c_el.attrib.get("t", "")
+                    s_idx = int(c_el.attrib.get("s", "-1")) if "s" in c_el.attrib else -1
+                    v_el = c_el.find("m:v", ns)
+                    is_el = c_el.find("m:is", ns)
                     val = ""
-                elif v_el is not None and v_el.text is not None:
-                    raw_v = v_el.text.strip()
-                    if ctype in ("str", "b"):
-                        val = raw_v
-                    elif s_idx in date_styles:
-                        try:
-                            serial = float(raw_v)
-                            if 20000 <= serial <= 80000:
-                                val = (date(1899, 12, 30) + timedelta(days=int(round(serial)))).isoformat()
-                            else:
-                                val = raw_v
-                        except ValueError:
+                    if ctype == "s" and v_el is not None and v_el.text is not None:
+                        val = shared[int(v_el.text)]
+                    elif ctype == "inlineStr" and is_el is not None:
+                        val = "".join(t.text or "" for t in is_el.findall(".//m:t", ns))
+                    elif ctype == "e":
+                        val = ""
+                    elif v_el is not None and v_el.text is not None:
+                        raw_v = v_el.text.strip()
+                        if ctype in ("str", "b"):
                             val = raw_v
-                    else:
-                        val = raw_v
-                vals[ci] = val.strip()
-            if max_c >= 0:
-                matrix.append([vals.get(i, "") for i in range(max_c + 1)])
+                        elif s_idx in date_styles:
+                            try:
+                                serial = float(raw_v)
+                                if 20000 <= serial <= 80000:
+                                    val = (date(1899, 12, 30) + timedelta(days=int(round(serial)))).isoformat()
+                                else:
+                                    val = raw_v
+                            except ValueError:
+                                val = raw_v
+                        else:
+                            val = raw_v
+                    vals[ci] = val.strip()
+                if max_c >= 0:
+                    matrix.append([vals.get(i, "") for i in range(max_c + 1)])
+            matrices.append(matrix)
+        return matrices
 
-        if not matrix:
-            return []
-        headers = [h.strip() for h in matrix[0]]
-        out: list[dict[str, str]] = []
-        for r in matrix[1:]:
-            if not any(r):
-                continue
-            out.append({headers[i]: (r[i] if i < len(r) else "") for i in range(len(headers)) if headers[i]})
-        return out
+
+def parse_xlsx_bytes(data: bytes) -> list[dict[str, str]]:
+    matrices = _xlsx_sheets_matrices(data)
+    matrix = matrices[0] if matrices else []
+    if not matrix:
+        return []
+    headers = [h.strip() for h in matrix[0]]
+    out: list[dict[str, str]] = []
+    for r in matrix[1:]:
+        if not any(r):
+            continue
+        out.append({headers[i]: (r[i] if i < len(r) else "") for i in range(len(headers)) if headers[i]})
+    return out
 
 
 def parse_tabular_upload(data: bytes, filename: str = "") -> list[dict[str, str]]:
@@ -2459,3 +2480,447 @@ def export_project_block_summary_csv(project_slug: str, cohort: str | None = Non
             ]
         )
     return buf.getvalue()
+
+
+# --- LCM Dissection Record (.xlsx / .csv) -> Smart-3SEQ2 Bench Task ---
+
+_DISSECT_PLACEHOLDER_SRC_RE = re.compile(r"^(?:0|\d+_sample_source|sample[_\s]*source)$", re.IGNORECASE)
+_DISSECT_PLACEHOLDER_TGT_RE = re.compile(r"^(?:0|\d+_target_section|target[_\s]*section)$", re.IGNORECASE)
+_DISSECT_PLACEHOLDER_TNUM_RE = re.compile(r"^(?:0|\d+_tube_number)$", re.IGNORECASE)
+_DISSECT_DEFAULT_STRIP_RE = re.compile(r"^(\d+)_strip_label$", re.IGNORECASE)
+_DISSECT_DEFAULT_REMARK_RE = re.compile(r"^remark\s*\d+$", re.IGNORECASE)
+
+
+def _norm_strip_label(raw: str, fallback_idx: int) -> str:
+    s = (raw or "").strip()
+    m = _DISSECT_DEFAULT_STRIP_RE.match(s)
+    if m:
+        return f"Strip {int(m.group(1))}"
+    return s or f"Strip {fallback_idx}"
+
+
+def _norm_tube_num(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s or _DISSECT_PLACEHOLDER_TNUM_RE.match(s):
+        return ""
+    try:
+        f = float(s)
+        if f.is_integer() and f > 0:
+            return str(int(f))
+    except ValueError:
+        pass
+    return s
+
+
+def _canon_dissect_comp(raw: str) -> str:
+    u = (raw or "").strip().upper()
+    if u in ("STROMA", "STROMAL", "IMMUNE"):
+        return "STROMAL"
+    if u in ("EPI", "EPITHELIUM", "EPITHELIAL"):
+        return "EPITHELIAL"
+    if u in ("SMG", "GLAND", "SEROMUCOGLAND", "SEROMUCOUS"):
+        return "SEROMUCOGLAND"
+    return u
+
+
+def _short_dissect_comp(raw: str) -> str:
+    u = (raw or "").strip().upper()
+    if u in ("EPITHELIAL", "EPITHELIUM"):
+        return "EPI"
+    if u in ("SEROMUCOGLAND", "SEROMUCOUS"):
+        return "SMG"
+    if u == "STROMAL":
+        return "STROMA"
+    return u or "ROI"
+
+
+def _extract_tubes_from_strip_matrix(matrix: list[list[str]]) -> list[dict[str, Any]]:
+    strip_starts = [
+        idx for idx, row in enumerate(matrix)
+        if row and row[0].strip().lower() == "strip label"
+    ]
+    if not strip_starts:
+        return []
+
+    tubes: list[dict[str, Any]] = []
+    for s_ord, start_i in enumerate(strip_starts, start=1):
+        end_i = strip_starts[s_ord] if s_ord < len(strip_starts) else len(matrix)
+        hdr_row = matrix[start_i]
+        strip_label = _norm_strip_label(hdr_row[1] if len(hdr_row) > 1 else "", s_ord)
+
+        sources = [""] * 8
+        targets = [""] * 8
+        letters = list("ABCDEFGH")
+        tnums = [""] * 8
+        tot_areas: list[float | None] = [None] * 8
+        frag_sums = [0.0] * 8
+        frag_counts = [0] * 8
+        remarks = [""] * 8
+
+        for r in matrix[start_i + 1 : end_i]:
+            if not r:
+                continue
+            key = r[0].strip().lower()
+            cells = [r[c].strip() if c < len(r) else "" for c in range(1, 9)]
+            if key == "sample source":
+                sources = cells
+            elif key == "target section":
+                targets = cells
+            elif key == "tube":
+                letters = [cells[i] or "ABCDEFGH"[i] for i in range(8)]
+            elif key == "tube number":
+                tnums = cells
+            elif key == "total fragment area":
+                tot_areas = [_clean_opt_float(cells[i]) for i in range(8)]
+            elif key.isdigit():
+                for i in range(8):
+                    fv = _clean_opt_float(cells[i])
+                    if fv is not None and fv > 0:
+                        frag_sums[i] += fv
+                        frag_counts[i] += 1
+            elif key in ("remark", "remarks"):
+                remarks = cells
+
+        for i in range(8):
+            src = sources[i].strip()
+            tgt = targets[i].strip()
+            if _DISSECT_PLACEHOLDER_SRC_RE.match(src):
+                src = ""
+            if _DISSECT_PLACEHOLDER_TGT_RE.match(tgt):
+                tgt = ""
+            if not src:
+                continue
+            area_val = tot_areas[i] if (tot_areas[i] is not None and tot_areas[i] > 0) else (frag_sums[i] if frag_sums[i] > 0 else 0.0)
+            area_clean: int | float = int(round(area_val)) if float(area_val).is_integer() else round(float(area_val), 1)
+            rem = "" if _DISSECT_DEFAULT_REMARK_RE.match(remarks[i]) else remarks[i]
+            tubes.append(
+                {
+                    "strip_index": s_ord,
+                    "strip_label": strip_label,
+                    "tube_order": letters[i] or "ABCDEFGH"[i],
+                    "tube_number": _norm_tube_num(tnums[i]),
+                    "sample_source": src,
+                    "target_section": tgt,
+                    "sample_id": f"{src}_{tgt}" if tgt else src,
+                    "area": area_clean,
+                    "fragments": frag_counts[i] or (1 if area_clean else 0),
+                    "remark": rem,
+                }
+            )
+    return tubes
+
+
+def _extract_tubes_from_tabular_rows(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
+    tubes: list[dict[str, Any]] = []
+    last_strip = "Strip 1"
+    strip_seen: dict[str, int] = {}
+    for row in rows:
+        raw_strip = _pick_col(row, "Strip Label", "strip_label", "strip")
+        if raw_strip:
+            last_strip = _norm_strip_label(raw_strip, len(strip_seen) + 1)
+        strip_idx = strip_seen.setdefault(last_strip, len(strip_seen) + 1)
+
+        src = _pick_col(row, "Sample Source", "sample_source", "block_id", "sample_block")
+        tgt = _pick_col(row, "Target Section", "target_section", "compartment", "dissection_index")
+        if _DISSECT_PLACEHOLDER_SRC_RE.match(src):
+            src = ""
+        if _DISSECT_PLACEHOLDER_TGT_RE.match(tgt):
+            tgt = ""
+        if not src:
+            continue
+
+        tord = _pick_col(row, "Tube Order", "tube_order", "Tube", "tube")
+        tnum = _norm_tube_num(_pick_col(row, "Tube Number", "tube_number"))
+        area_f = _clean_opt_float(_pick_col(row, "Total Fragment Area", "total_fragment_area", "area")) or 0.0
+        area_clean: int | float = int(round(area_f)) if float(area_f).is_integer() else round(float(area_f), 1)
+        raw_rem = _pick_col(row, "Remark", "Remarks", "remark", "notes")
+        rem = "" if _DISSECT_DEFAULT_REMARK_RE.match(raw_rem) else raw_rem
+        tubes.append(
+            {
+                "strip_index": strip_idx,
+                "strip_label": last_strip,
+                "tube_order": tord,
+                "tube_number": tnum,
+                "sample_source": src,
+                "target_section": tgt,
+                "sample_id": f"{src}_{tgt}" if tgt else src,
+                "area": area_clean,
+                "fragments": 1 if area_clean else 0,
+                "remark": rem,
+            }
+        )
+    return tubes
+
+
+def _resolve_smart3seq_lmd_protocol() -> tuple[str, str]:
+    from . import markdown_sop
+
+    prots = markdown_sop.list_protocols()
+    for p in prots:
+        if p["slug"] == "smart_3seq2_lmd_tissue":
+            return p["slug"], p["title"]
+    for p in prots:
+        hay = f"{p['slug']} {p['title']}".lower()
+        if "smart" in hay and "3seq" in hay and any(k in hay for k in ("microdissect", "lmd", "lcm", "tissue")):
+            return p["slug"], p["title"]
+    for p in prots:
+        hay = f"{p['slug']} {p['title']}".lower()
+        if "smart" in hay and "3seq" in hay:
+            return p["slug"], p["title"]
+    return "smart_3seq2_lmd_tissue", "Smart-3SEQ2 — Microdissected Tissue"
+
+
+def parse_dissection_record(data: bytes, filename: str = "") -> dict[str, Any]:
+    if not data:
+        raise ValueError("Uploaded dissection record is empty")
+
+    tubes: list[dict[str, Any]] = []
+    is_xlsx = filename.lower().endswith(".xlsx") or data[:4] == b"PK\x03\x04"
+    if is_xlsx:
+        matrices = _xlsx_sheets_matrices(data)
+        for mat in matrices:
+            tubes = _extract_tubes_from_strip_matrix(mat)
+            if tubes:
+                break
+        if not tubes:
+            for mat in matrices:
+                if not mat:
+                    continue
+                hdrs = [h.strip() for h in mat[0]]
+                trows = [
+                    {hdrs[i]: (r[i] if i < len(r) else "") for i in range(len(hdrs)) if hdrs[i]}
+                    for r in mat[1:]
+                    if any(r)
+                ]
+                tubes = _extract_tubes_from_tabular_rows(trows)
+                if tubes:
+                    break
+    else:
+        tubes = _extract_tubes_from_tabular_rows(parse_tabular_upload(data, filename=filename))
+
+    if not tubes:
+        raise ValueError("No filled dissection tubes found in this sheet (only blank or template placeholder rows)")
+
+    # Match Sample Source IDs against known project blocks & open Dissection Queue
+    with connect() as conn:
+        proj_names = {
+            r["slug"]: r["name"]
+            for r in conn.execute("SELECT slug, name FROM projects WHERE archived = 0").fetchall()
+        }
+        known_blocks = conn.execute(
+            """
+            SELECT DISTINCT project_slug, block_id FROM rnaseq_libraries
+            UNION
+            SELECT DISTINCT project_slug, block_id FROM rnaseq_block_status
+            UNION
+            SELECT DISTINCT project_slug, block_id FROM lcm_blocks
+            """
+        ).fetchall()
+        q_rows = conn.execute(
+            """
+            SELECT project_slug, block_id, dissection_queue_json
+            FROM rnaseq_block_status
+            WHERE dissection_queue_json != '' AND dissection_queue_json != '{}'
+            """
+        ).fetchall()
+
+    active_blocks = [(r["project_slug"], r["block_id"]) for r in known_blocks if r["project_slug"] in proj_names]
+    open_queues: dict[tuple[str, str], dict[str, int]] = {}
+    for qr in q_rows:
+        if qr["project_slug"] not in proj_names:
+            continue
+        try:
+            qd = {str(k).upper(): int(v) for k, v in json.loads(qr["dissection_queue_json"]).items() if int(v) > 0}
+        except Exception:
+            qd = {}
+        if qd:
+            open_queues[(qr["project_slug"], qr["block_id"])] = qd
+
+    def _match_source(src: str) -> tuple[str, str] | None:
+        sl = src.lower()
+        exact = [kb for kb in active_blocks if kb[1].lower() == sl]
+        if len(exact) == 1:
+            return exact[0]
+        suf = [kb for kb in active_blocks if kb[1].lower().endswith(sl)]
+        if len(suf) == 1:
+            return suf[0]
+        # Prefer block with an open dissection queue if multiple projects share suffix
+        suf_q = [kb for kb in suf if kb in open_queues]
+        if len(suf_q) == 1:
+            return suf_q[0]
+        return exact[0] if exact else None
+
+    proj_votes: Counter[str] = Counter()
+    source_order: list[str] = []
+    source_targets: dict[str, list[str]] = defaultdict(list)
+    source_match_map: dict[str, tuple[str, str] | None] = {}
+
+    for t in tubes:
+        src = t["sample_source"]
+        if src not in source_match_map:
+            source_order.append(src)
+            m = _match_source(src)
+            source_match_map[src] = m
+        if source_match_map[src]:
+            proj_votes[source_match_map[src][0]] += 1
+        source_targets[src].append(t["target_section"] or "ROI")
+
+    detected_proj_slug = proj_votes.most_common(1)[0][0] if proj_votes else ""
+    detected_proj_name = proj_names.get(detected_proj_slug, "")
+
+    source_groups: list[dict[str, Any]] = []
+    summary_chunks: list[str] = []
+    queue_deductions: list[dict[str, Any]] = []
+    matched_queue_captures = 0
+
+    for src in source_order:
+        t_counts: dict[str, int] = {}
+        for tg in source_targets[src]:
+            t_counts[tg] = t_counts.get(tg, 0) + 1
+        match_pair = source_match_map[src]
+        source_groups.append(
+            {
+                "sample_source": src,
+                "project_slug": match_pair[0] if match_pair else "",
+                "matched_block_id": match_pair[1] if match_pair else "",
+                "tube_count": sum(t_counts.values()),
+                "targets": [{"target": k, "short": _short_dissect_comp(k), "count": v} for k, v in t_counts.items()],
+            }
+        )
+        inner = ", ".join(f"{v} {_short_dissect_comp(k)}" for k, v in t_counts.items())
+        summary_chunks.append(f"{src} ({inner})")
+
+        if match_pair and match_pair in open_queues:
+            cur_q = dict(open_queues[match_pair])
+            rem_q = dict(cur_q)
+            deductedHere = 0
+            for raw_tg, cnt in t_counts.items():
+                canon = _canon_dissect_comp(raw_tg)
+                q_key = canon if canon in rem_q else (raw_tg.upper() if raw_tg.upper() in rem_q else "")
+                if q_key and rem_q.get(q_key, 0) > 0:
+                    take = min(rem_q[q_key], cnt)
+                    rem_q[q_key] -= take
+                    if rem_q[q_key] <= 0:
+                        rem_q.pop(q_key, None)
+                    deductedHere += take
+            if deductedHere > 0:
+                matched_queue_captures += deductedHere
+                queue_deductions.append(
+                    {
+                        "project_slug": match_pair[0],
+                        "block_id": match_pair[1],
+                        "sample_source": src,
+                        "deducted_captures": deductedHere,
+                        "remaining_queue": rem_q,
+                    }
+                )
+
+    strips_order: list[str] = []
+    by_strip: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for t in tubes:
+        sl = t["strip_label"]
+        if sl not in by_strip:
+            strips_order.append(sl)
+        by_strip[sl].append(t)
+
+    tube_count = len(tubes)
+    strip_count = len(strips_order)
+    source_count = len(source_order)
+    prot_slug, prot_title = _resolve_smart3seq_lmd_protocol()
+
+    suggested_title = (
+        f"Smart-3SEQ2 — Microdissected Tissue "
+        f"({tube_count} {'tube' if tube_count == 1 else 'tubes'} · {strip_count} {'strip' if strip_count == 1 else 'strips'})"
+    )
+
+    note_lines = [
+        f"Samples ({tube_count} {'tube' if tube_count == 1 else 'tubes'} · {strip_count} {'strip' if strip_count == 1 else 'strips'} · {source_count} {'source' if source_count == 1 else 'sources'}): "
+        + ", ".join(summary_chunks)
+    ]
+    for sl in strips_order:
+        items_txt = []
+        for t in by_strip[sl]:
+            pos = f"{t['tube_order']}#{t['tube_number']}" if t["tube_number"] else t["tube_order"]
+            meta_parts = []
+            if t["area"]:
+                meta_parts.append(f"{t['area']:,} µm²" if isinstance(t["area"], int) else f"{t['area']:,.1f} µm²")
+            if t["remark"]:
+                meta_parts.append(t["remark"])
+            meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+            items_txt.append(f"{pos} {t['sample_id']}{meta_str}")
+        note_lines.append(f"[{sl}] " + " · ".join(items_txt))
+
+    return {
+        "filename": filename,
+        "tube_count": tube_count,
+        "strip_count": strip_count,
+        "source_count": source_count,
+        "strips": strips_order,
+        "tubes": tubes,
+        "source_groups": source_groups,
+        "detected_project_slug": detected_proj_slug,
+        "detected_project_name": detected_proj_name,
+        "protocol_slug": prot_slug,
+        "protocol_title": prot_title,
+        "suggested_title": suggested_title,
+        "suggested_duration_min": 180,
+        "suggested_notes": "\n".join(note_lines),
+        "matched_queue_captures": matched_queue_captures,
+        "matched_queue_patients": len(queue_deductions),
+        "queue_deductions": queue_deductions,
+    }
+
+
+def import_dissection_record_task(
+    data: bytes,
+    filename: str = "",
+    scheduled_date: str | None = None,
+    start_time: str = "",
+    duration_min: int = 180,
+    title: str = "",
+    project_slug: str | None = None,
+    protocol_slug: str | None = None,
+    notes: str | None = None,
+    deduct_dissection_queue: bool = False,
+) -> dict[str, Any]:
+    from . import db as _db
+
+    parsed = parse_dissection_record(data=data, filename=filename)
+    eff_proj = (
+        (project_slug.strip() or None)
+        if project_slug is not None
+        else (parsed["detected_project_slug"] or None)
+    )
+    eff_prot = (
+        protocol_slug.strip()
+        if protocol_slug is not None
+        else parsed["protocol_slug"]
+    )
+    eff_title = (title or "").strip() or parsed["suggested_title"]
+    eff_notes = notes if notes is not None else parsed["suggested_notes"]
+
+    task = _db.create_task(
+        title=eff_title,
+        scheduled_date=scheduled_date or _db.today_iso(),
+        start_time=start_time,
+        duration_min=int(duration_min or 180),
+        project_slug=eff_proj,
+        protocol_slug=eff_prot,
+        notes=eff_notes,
+    )
+
+    deducted_patients = 0
+    if deduct_dissection_queue and parsed["queue_deductions"]:
+        for qd in parsed["queue_deductions"]:
+            _db.upsert_rnaseq_block_status(
+                project_slug=qd["project_slug"],
+                block_id=qd["block_id"],
+                dissection_queue=qd["remaining_queue"],
+            )
+            deducted_patients += 1
+
+    return {
+        "task": task,
+        "parsed": parsed,
+        "deducted_queue_patients": deducted_patients,
+    }
