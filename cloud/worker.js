@@ -6,7 +6,7 @@ import { scryptSync, timingSafeEqual, randomBytes, createHash } from "node:crypt
 import { inflateRawSync } from "node:zlib";
 import { ASSETS } from "./assets.js";
 
-const APP_VERSION = "0.7.7";
+const APP_VERSION = "0.8.0";
 const SHELL_VERSION = 3;
 const SESSION_COOKIE = "focal_session";
 

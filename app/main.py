@@ -14,9 +14,9 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import auth, cloud_sync, db, markdown_sop, sync
+from . import auth, cloud_sync, db, markdown_sop, sync, wsi
 
-APP_VERSION = "0.7.7"
+APP_VERSION = "0.8.0"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -177,7 +177,7 @@ async def auth_and_cache_middleware(request: Request, call_next):
 
 
 def _handle_err(exc: Exception) -> HTTPException:
-    if isinstance(exc, KeyError):
+    if isinstance(exc, (KeyError, FileNotFoundError)):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, FileExistsError):
         return HTTPException(status_code=409, detail=str(exc))
@@ -834,7 +834,115 @@ def api_export_rnaseq_csv(
 @app.get("/api/projects/{slug}/rnaseq-summary")
 def api_get_project_rnaseq_summary(slug: str, cohort: str | None = None):
     try:
-        return db.get_project_rnaseq_summary(project_slug=slug, cohort=cohort or None)
+        res = db.get_project_rnaseq_summary(project_slug=slug, cohort=cohort or None)
+        try:
+            res["histo"] = wsi.get_public_project_histo_summary(slug)
+        except Exception:
+            res["histo"] = {"available": False, "patient_summary": {}}
+        return res
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+# --- Whole-Slide H&E, LMD Capture Gallery & GeoJSON Overlays (Peek Engine) ---
+
+
+@app.get("/api/projects/{slug}/histo")
+def api_get_project_histo(slug: str, refresh: bool = False):
+    try:
+        if refresh:
+            wsi.invalidate_index_cache(slug)
+        return wsi.get_public_project_histo_summary(slug)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.put("/api/projects/{slug}/histo/config")
+async def api_save_project_histo_config(slug: str, request: Request):
+    body = await request.json()
+    try:
+        wsi.save_project_histo_config(slug, body)
+        return wsi.get_public_project_histo_summary(slug)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/projects/{slug}/histo/patients/{block_id}")
+def api_get_patient_histo_slides(slug: str, block_id: str):
+    try:
+        return wsi.get_patient_slides_detail(slug, block_id)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/projects/{slug}/histo/slides/{slide_id}/info")
+def api_get_histo_slide_info(slug: str, slide_id: str):
+    try:
+        return wsi.get_slide_info(slug, slide_id)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/projects/{slug}/histo/slides/{slide_id}/thumb.jpg")
+def api_get_histo_slide_thumb(slug: str, slide_id: str, size: int = 320):
+    try:
+        jpg = wsi.get_slide_thumbnail_bytes(slug, slide_id, size=size)
+        return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/projects/{slug}/histo/slides/{slide_id}/tiles/{level}/{col}_{row}.jpg")
+def api_get_histo_slide_tile(slug: str, slide_id: str, level: int, col: int, row: int):
+    try:
+        jpg = wsi.get_slide_tile_bytes(slug, slide_id, level=level, col=col, row=row)
+        if jpg is None:
+            raise HTTPException(status_code=404, detail="Tile out of bounds")
+        return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/projects/{slug}/histo/overlays/{overlay_id}")
+def api_get_histo_overlay_meta(slug: str, overlay_id: str):
+    try:
+        return wsi.get_overlay_metadata(slug, overlay_id)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/projects/{slug}/histo/slides/{slide_id}/overlay-tiles/{level}/{col}_{row}.png")
+def api_get_histo_overlay_tile(slug: str, slide_id: str, level: int, col: int, row: int, s: str = ""):
+    try:
+        png = wsi.render_overlay_tile_png(slug, slide_id, level=level, col=col, row=row, style_b64=s)
+        return Response(content=png, media_type="image/png", headers={"Cache-Control": "private, max-age=600"})
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/projects/{slug}/histo/slides/{slide_id}/overlay-hit")
+def api_hit_histo_overlay(slug: str, slide_id: str, x: float, y: float, tol: float = 8.0, s: str = ""):
+    try:
+        return wsi.hit_test_overlay(slug, slide_id, x=x, y=y, tol=tol, style_b64=s) or {"hit": False}
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/projects/{slug}/histo/slides/{slide_id}/annotations")
+def api_get_histo_annotations(slug: str, slide_id: str):
+    try:
+        return wsi.get_slide_annotations(slug, slide_id)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.put("/api/projects/{slug}/histo/slides/{slide_id}/annotations")
+async def api_save_histo_annotations(slug: str, slide_id: str, request: Request):
+    body = await request.json()
+    try:
+        return wsi.save_slide_annotations(slug, slide_id, body.get("items") or [])
     except Exception as exc:
         raise _handle_err(exc)
 

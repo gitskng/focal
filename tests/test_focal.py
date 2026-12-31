@@ -86,6 +86,7 @@ def test_zero_leak_before_login_and_registration_lock(isolated_env):
     assert client.get("/api/rnaseq").status_code == 401
     assert client.get("/api/rnaseq/export.csv").status_code == 401
     assert client.get("/api/projects/Cohort_Alpha/rnaseq-summary").status_code == 401
+    assert client.get("/api/projects/Cohort_Alpha/histo").status_code == 401
     assert client.put("/api/rnaseq/blocks", json={"project_slug": "Cohort_Alpha", "block_id": "B1"}).status_code == 401
     assert client.get("/api/projects/Cohort_Alpha/rnaseq-blocks.csv").status_code == 401
     assert client.get("/api/sidebar-prefs").status_code == 401
@@ -816,3 +817,180 @@ def test_rnaseq_xlsx_import_hierarchy_ordering_and_crud(isolated_env, monkeypatc
     assert "01_02_STROMA" in imp_dr["task"]["notes"]
     assert "porous" in imp_dr["task"]["notes"]
     assert imp_dr["deducted_queue_patients"] == 1
+
+
+def test_wsi_histo_tiles_lmd_captures_overlays_and_roi_renaming(isolated_env, tmp_path):
+    import json
+    import numpy as np
+    import tifffile
+    from PIL import Image
+
+    client, proj_dir, _ = isolated_env
+    _setup_admin(client)
+
+    np_dir = proj_dir / "Nasal_Polyp"
+    ome_dir = np_dir / "3_histo_analysis" / "OME-TIFF"
+    cons_dir = np_dir / "3_histo_analysis" / "consensus"
+    restricted_dir = np_dir / "restricted" / "raw_slides"
+    lmd_dir = proj_dir.parent / "Dissection Record" / "2026-12-28" / "0102"
+    for d in (ome_dir, cons_dir, restricted_dir, lmd_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    client.post("/api/projects/sync")
+    client.post(
+        "/api/rnaseq/libraries",
+        json={
+            "project_slug": "Nasal_Polyp",
+            "sample_id": "990002_epi",
+            "block_id": "9900001_02",
+            "lib_type": "LCM",
+            "compartment": "EPITHELIAL",
+        },
+    )
+
+    # 1. Write a synthetic 2-level tiled OME-TIFF with PhysicalSizeX=0.25 µm/px
+    base_img = np.full((512, 512, 3), (232, 185, 212), dtype=np.uint8)
+    base_img[100:300, 120:320] = (140, 70, 165)
+    ome_path = ome_dir / "0102.ome.tif"
+    ome_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">'
+        '<Instrument ID="Instrument:0"><Objective ID="Objective:0" NominalMagnification="40"/></Instrument>'
+        '<Image ID="Image:0" Name="0102">'
+        '<Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="512" SizeY="512" SizeC="3" SizeZ="1" SizeT="1" '
+        'PhysicalSizeX="0.25" PhysicalSizeXUnit="um" PhysicalSizeY="0.25" PhysicalSizeYUnit="um"/>'
+        "</Image></OME>"
+    )
+    with tifffile.TiffWriter(ome_path, ome=False) as tw:
+        tw.write(
+            base_img,
+            tile=(256, 256),
+            photometric="rgb",
+            compression="deflate",
+            subifds=1,
+            description=ome_xml,
+        )
+        tw.write(
+            base_img[::2, ::2],
+            tile=(256, 256),
+            photometric="rgb",
+            compression="deflate",
+            subfiletype=1,
+        )
+
+    # 2. Write a reference consensus GeoJSON overlay + 2 LMD pre/post-cut captures
+    (cons_dir / "0102_consensus.geojson").write_text(
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[[120, 100], [320, 100], [320, 300], [120, 300], [120, 100]]],
+                        },
+                        "properties": {
+                            "objectType": "annotation",
+                            "classification": {"name": "Sampled field", "color": [0, 220, 255]},
+                            "measurements": {"eosinophil": 14, "epithelium %": 78.5},
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    Image.fromarray(base_img[:256, :256]).save(lmd_dir / "LMDPic_pre_wil_101_ch00.tif")
+    Image.fromarray(base_img[:256, :256]).save(lmd_dir / "LMDPic_cut_wol_102_ch00.tif")
+
+    # 3. Restricted folder configuration must be blocked (403)
+    bad_cfg = client.put(
+        "/api/projects/Nasal_Polyp/histo/config",
+        json={"slide_dirs": [str(restricted_dir)]},
+    )
+    assert bad_cfg.status_code == 403
+
+    # 4. Patient summary automatically matches 9900001_02 -> 0102.ome.tif + 2 LMD captures + 1 overlay
+    rna_sum = client.get("/api/projects/Nasal_Polyp/rnaseq-summary").json()
+    p_histo = rna_sum["histo"]["patient_summary"]["9900001_02"]
+    assert p_histo["wsi_count"] == 1
+    assert p_histo["lmd_count"] == 2
+    assert p_histo["overlay_count"] == 1
+
+    pat_slides = client.get("/api/projects/Nasal_Polyp/histo/patients/9900001_02").json()
+    assert len(pat_slides["slides"]) == 3
+    wsi_slide = pat_slides["slides"][0]
+    assert wsi_slide["kind"] == "wsi"
+    sid = wsi_slide["slide_id"]
+    oid = wsi_slide["overlays"][0]["id"]
+
+    # 5. Slide info, thumbnail JPEG, pyramid tile JPEG, overlay metadata, overlay PNG tile & hit-test
+    info = client.get(f"/api/projects/Nasal_Polyp/histo/slides/{sid}/info").json()
+    assert info["width"] == 512 and info["height"] == 512
+    assert info["mpp_x"] == 0.25
+    comp_names = [c["name"] for c in info["compartments"]]
+    assert comp_names[:3] == ["EPITHELIAL", "STROMAL", "SEROMUCOGLAND"]
+    assert "Tumor" not in comp_names and "Non-Tumor" not in comp_names
+
+    thumb_r = client.get(f"/api/projects/Nasal_Polyp/histo/slides/{sid}/thumb.jpg?size=160")
+    assert thumb_r.status_code == 200 and thumb_r.content[:3] == b"\xff\xd8\xff"
+
+    tile_r = client.get(f"/api/projects/Nasal_Polyp/histo/slides/{sid}/tiles/{info['max_level']}/0_0.jpg")
+    assert tile_r.status_code == 200 and tile_r.content[:3] == b"\xff\xd8\xff"
+
+    ov_meta = client.get(f"/api/projects/Nasal_Polyp/histo/overlays/{oid}").json()
+    assert ov_meta["classes"][0]["name"] == "Sampled field"
+
+    style_b64 = base64.urlsafe_b64encode(json.dumps({"o": [oid], "fo": 0.35}).encode()).decode().rstrip("=")
+    ov_tile = client.get(
+        f"/api/projects/Nasal_Polyp/histo/slides/{sid}/overlay-tiles/{info['max_level']}/0_0.png?s={style_b64}"
+    )
+    assert ov_tile.status_code == 200 and ov_tile.content[:4] == b"\x89PNG"
+
+    hit = client.get(
+        f"/api/projects/Nasal_Polyp/histo/slides/{sid}/overlay-hit?x=200&y=200&tol=6&s={style_b64}"
+    ).json()
+    assert hit["class"] == "Sampled field"
+    assert ["eosinophil", 14] in hit["measurements"]
+
+    # 6. Working ROI polygon annotation save, µm² calculation (200x100 px * 0.25^2 = 1250.0 µm²), and custom rename
+    saved_ann = client.put(
+        f"/api/projects/Nasal_Polyp/histo/slides/{sid}/annotations",
+        json={
+            "items": [
+                {
+                    "id": "roi-test-1",
+                    "name": "EPITHELIAL #1",
+                    "compartment": "EPITHELIAL",
+                    "polys": [[[[100, 100], [300, 100], [300, 200], [100, 200], [100, 100]]]],
+                }
+            ]
+        },
+    ).json()
+    assert len(saved_ann["items"]) == 1
+    assert saved_ann["items"][0]["area_um2"] == 1250.0
+
+    # Rename the annotation and switch compartment to SEROMUCOGLAND
+    renamed_ann = client.put(
+        f"/api/projects/Nasal_Polyp/histo/slides/{sid}/annotations",
+        json={
+            "items": [
+                {
+                    "id": "roi-test-1",
+                    "name": "Intact Ciliated Epithelium — Target A",
+                    "compartment": "SEROMUCOGLAND",
+                    "polys": saved_ann["items"][0]["polys"],
+                }
+            ]
+        },
+    ).json()
+    assert renamed_ann["items"][0]["name"] == "Intact Ciliated Epithelium — Target A"
+    assert renamed_ann["items"][0]["compartment"] == "SEROMUCOGLAND"
+
+    # Verify Peek-compatible GeoJSON written on disk in <Project>/annotations/0102.geojson
+    disk_geo = json.loads((np_dir / "annotations" / "0102.geojson").read_text(encoding="utf-8"))
+    feat0 = disk_geo["features"][0]
+    assert feat0["properties"]["name"] == "Intact Ciliated Epithelium — Target A"
+    assert feat0["properties"]["classification"]["name"] == "SEROMUCOGLAND"
+    assert feat0["properties"]["measurements"]["area_um2"] == 1250.0
