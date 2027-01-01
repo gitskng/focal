@@ -1128,3 +1128,9 @@ def test_dissection_workspace_wsi_overlays_mapped_tiffs_and_review_editing(isola
         json={"action": "restore_pipeline_backup"},
     ).json()
     assert restored["annotations"][0]["confidence_tier"] == "REVIEW_PRIORITY"
+
+    # Frontend regression check: only Before/After/Cap tabs (no Warped QC / Slide Map), free rotate/flip bar, and freehand pointer tracing
+    js_txt = client.get("/static/app.js").text
+    assert "Warped QC" not in js_txt and "Slide Map" not in js_txt
+    assert "data-xf-range" in js_txt and 'step="0.5"' in js_txt
+    assert 'svgEl.addEventListener("pointerdown"' in js_txt

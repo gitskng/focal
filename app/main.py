@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, cloud_sync, db, markdown_sop, sync, wsi
 
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.9.1"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 

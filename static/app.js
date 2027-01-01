@@ -218,8 +218,9 @@
       loadingDetailKey: "",
       selectedRoiId: "",
       selectedSampleId: "",
-      mediaTab: "qc",
+      mediaTab: "before",
       captureIdx: 0,
+      imgTransforms: {},
       showAnnotations: true,
       drawMode: false,
       redrawTargetId: "",
@@ -4879,16 +4880,6 @@
       }
     });
 
-    // Global freehand ROI mouseup handler for Dissection annotation editor
-    window.addEventListener("mouseup", () => {
-      if (state.dissection.isFreehandDrag) {
-        state.dissection.isFreehandDrag = false;
-        if (state.dissection.draftPts.length >= 3) {
-          finishDissectDraftPolygon();
-        }
-      }
-    });
-
     // Native macOS Focal.app WKWebView menu bridge
     window.addEventListener("message", (e) => {
       const t = e.data?.type;
@@ -4945,7 +4936,7 @@
     if (_osdLoadPromise) return _osdLoadPromise;
     _osdLoadPromise = new Promise((resolve, reject) => {
       const s = document.createElement("script");
-      s.src = "/static/vendor/openseadragon.min.js?v=0.9.0";
+      s.src = "/static/vendor/openseadragon.min.js?v=0.9.1";
       s.onload = () =>
         window.OpenSeadragon ? resolve(window.OpenSeadragon) : reject(new Error("OpenSeadragon failed to initialize"));
       s.onerror = () => {
@@ -6050,24 +6041,172 @@
     }
   }
 
+  const DISSECT_XF_KEY = "focal_dissect_xf_v1";
+  let _dissectXfLoaded = false;
+
+  function _ensureDissectXfLoaded() {
+    if (_dissectXfLoaded) return;
+    _dissectXfLoaded = true;
+    try {
+      const raw = sessionStorage.getItem(DISSECT_XF_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") state.dissection.imgTransforms = parsed;
+      }
+    } catch (_) {}
+  }
+
+  function _normDeg(val) {
+    let d = Number(val);
+    if (!isFinite(d)) return 0;
+    if (d > 180 || d < -180) {
+      d = ((((d + 180) % 360) + 360) % 360) - 180;
+    }
+    d = Math.round(d * 10) / 10;
+    return Object.is(d, -0) ? 0 : d;
+  }
+
+  function _getDissectImgXf(blockKey) {
+    _ensureDissectXfLoaded();
+    const cur = state.dissection.imgTransforms[blockKey];
+    return {
+      deg: _normDeg(cur?.deg || 0),
+      flipH: Boolean(cur?.flipH),
+      flipV: Boolean(cur?.flipV),
+    };
+  }
+
+  function _applyImgXfToEl(imgEl, xf) {
+    if (!imgEl) return;
+    const wrap = imgEl.parentElement;
+    const w0 = imgEl.offsetWidth || imgEl.naturalWidth || 1;
+    const h0 = imgEl.offsetHeight || imgEl.naturalHeight || 1;
+    const cw = Math.max(24, (wrap?.clientWidth || w0) - 6);
+    const ch = Math.max(24, (wrap?.clientHeight || h0) - 6);
+    const rad = (xf.deg * Math.PI) / 180;
+    const cos = Math.abs(Math.cos(rad));
+    const sin = Math.abs(Math.sin(rad));
+    const rotW = w0 * cos + h0 * sin;
+    const rotH = w0 * sin + h0 * cos;
+    const fit = rotW > 0 && rotH > 0 ? Math.min(1, cw / rotW, ch / rotH) : 1;
+    const sx = xf.flipH ? -1 : 1;
+    const sy = xf.flipV ? -1 : 1;
+    imgEl.style.transform =
+      xf.deg === 0 && sx === 1 && sy === 1
+        ? ""
+        : `scale(${fit.toFixed(4)}) rotate(${xf.deg}deg) scale(${sx}, ${sy})`;
+  }
+
+  function _applyAllVisibleDissectImgXf(blockKey) {
+    if (!blockKey) return;
+    const xf = _getDissectImgXf(blockKey);
+    const isReset = xf.deg === 0 && !xf.flipH && !xf.flipV;
+    document.querySelectorAll(`[data-ds-xf-img="${CSS.escape(blockKey)}"]`).forEach((img) => {
+      _applyImgXfToEl(img, xf);
+    });
+    document.querySelectorAll(`[data-ds-xf-bar="${CSS.escape(blockKey)}"]`).forEach((bar) => {
+      const rng = bar.querySelector("[data-xf-range]");
+      if (rng && document.activeElement !== rng) rng.value = String(xf.deg);
+      const num = bar.querySelector("[data-xf-num]");
+      if (num && document.activeElement !== num) num.value = String(xf.deg);
+      bar.querySelector("[data-xf-fliph]")?.classList.toggle("active", xf.flipH);
+      bar.querySelector("[data-xf-flipv]")?.classList.toggle("active", xf.flipV);
+      const rst = bar.querySelector("[data-xf-reset]");
+      if (rst) rst.disabled = isReset;
+    });
+  }
+
+  function _setDissectImgXf(blockKey, patch) {
+    const prev = _getDissectImgXf(blockKey);
+    const next = {
+      deg: patch.deg !== undefined ? _normDeg(patch.deg) : prev.deg,
+      flipH: patch.flipH !== undefined ? Boolean(patch.flipH) : prev.flipH,
+      flipV: patch.flipV !== undefined ? Boolean(patch.flipV) : prev.flipV,
+    };
+    state.dissection.imgTransforms[blockKey] = next;
+    try {
+      sessionStorage.setItem(DISSECT_XF_KEY, JSON.stringify(state.dissection.imgTransforms));
+    } catch (_) {}
+    _applyAllVisibleDissectImgXf(blockKey);
+    return next;
+  }
+
+  function _renderDissectXfBarHtml(blockKey) {
+    const xf = _getDissectImgXf(blockKey);
+    const isReset = xf.deg === 0 && !xf.flipH && !xf.flipV;
+    return `
+      <div class="dissect-xf-bar" data-ds-xf-bar="${esc(blockKey)}">
+        <button type="button" class="dissect-xf-btn ${xf.flipH ? "active" : ""}" data-xf-fliph title="Flip horizontal">&#8644;</button>
+        <button type="button" class="dissect-xf-btn ${xf.flipV ? "active" : ""}" data-xf-flipv title="Flip vertical">&#8645;</button>
+        <input type="range" class="dissect-xf-range" data-xf-range min="-180" max="180" step="0.5" value="${xf.deg}" title="Free rotation (-180° to +180°)" />
+        <label class="dissect-xf-deg-wrap" title="Free rotation angle in degrees">
+          <input type="number" class="dissect-xf-num" data-xf-num min="-360" max="360" step="0.5" value="${xf.deg}" />
+          <span>&deg;</span>
+        </label>
+        <button type="button" class="dissect-xf-btn" data-xf-reset title="Reset rotation &amp; flip" ${isReset ? "disabled" : ""}>&#8634;</button>
+      </div>
+    `;
+  }
+
+  function _bindDissectXfScope(scopeEl, blockKey) {
+    if (!scopeEl || !blockKey) return;
+    scopeEl.querySelectorAll(`[data-ds-xf-img="${CSS.escape(blockKey)}"]`).forEach((img) => {
+      const applyNow = () => _applyImgXfToEl(img, _getDissectImgXf(blockKey));
+      img.addEventListener("load", applyNow);
+      if (img.complete) requestAnimationFrame(applyNow);
+    });
+    scopeEl.querySelectorAll(`[data-ds-xf-bar="${CSS.escape(blockKey)}"]`).forEach((bar) => {
+      bar.querySelector("[data-xf-fliph]")?.addEventListener("click", () => {
+        const cur = _getDissectImgXf(blockKey);
+        _setDissectImgXf(blockKey, { flipH: !cur.flipH });
+      });
+      bar.querySelector("[data-xf-flipv]")?.addEventListener("click", () => {
+        const cur = _getDissectImgXf(blockKey);
+        _setDissectImgXf(blockKey, { flipV: !cur.flipV });
+      });
+      const rng = bar.querySelector("[data-xf-range]");
+      const num = bar.querySelector("[data-xf-num]");
+      rng?.addEventListener("input", () => {
+        const next = _setDissectImgXf(blockKey, { deg: rng.value });
+        if (num) num.value = String(next.deg);
+      });
+      num?.addEventListener("input", () => {
+        if (num.value === "" || num.value === "-") return;
+        const d = Number(num.value);
+        if (!isFinite(d)) return;
+        const next = _setDissectImgXf(blockKey, { deg: d });
+        if (rng) rng.value = String(next.deg);
+      });
+      num?.addEventListener("change", () => {
+        const next = _setDissectImgXf(blockKey, { deg: num.value || 0 });
+        num.value = String(next.deg);
+        if (rng) rng.value = String(next.deg);
+      });
+      bar.querySelector("[data-xf-reset]")?.addEventListener("click", () => {
+        const next = _setDissectImgXf(blockKey, { deg: 0, flipH: false, flipV: false });
+        if (rng) rng.value = String(next.deg);
+        if (num) num.value = String(next.deg);
+      });
+    });
+  }
+
   function _pickDefaultMediaTabForSample(sampleId) {
     const det = state.dissection.detail;
     if (!det) return;
     const tube = (det.tubes || []).find((t) => t.sample_id === sampleId) || det.tubes?.[0];
     state.dissection.captureIdx = 0;
-    if (tube?.qc_detail_url) {
-      state.dissection.mediaTab = "qc";
-    } else if (tube?.captures?.some((c) => c.role === "before")) {
-      state.dissection.mediaTab = "before";
-    } else if (tube?.captures?.some((c) => c.role === "after")) {
-      state.dissection.mediaTab = "after";
-    } else if (tube?.captures?.some((c) => c.role === "cap")) {
-      state.dissection.mediaTab = "cap";
-    } else if (det.qc_overview_url) {
-      state.dissection.mediaTab = "overview";
-    } else {
-      state.dissection.mediaTab = "qc";
+    const curRole = String(state.dissection.mediaTab || "").split(":")[0];
+    if (["before", "after", "cap"].includes(curRole) && tube?.captures?.some((c) => c.role === curRole)) {
+      state.dissection.mediaTab = curRole;
+      return;
     }
+    for (const role of ["before", "after", "cap"]) {
+      if (tube?.captures?.some((c) => c.role === role)) {
+        state.dissection.mediaTab = role;
+        return;
+      }
+    }
+    state.dissection.mediaTab = "before";
   }
 
   function stepDissectBlock(delta) {
@@ -6185,7 +6324,7 @@
       dedup.pop();
     }
     if (dedup.length < 3 || calcRingAreaPx2(dedup) < 1.0) {
-      toast("Polygon needs at least 3 distinct points");
+      toast("Drag a larger freehand loop to save contour");
       return;
     }
     const ring = [...dedup, [...dedup[0]]];
@@ -6335,7 +6474,10 @@
 
     if (state.dissection.drawMode) {
       const dPts = state.dissection.draftPts;
-      const previewImgPts = state.dissection.cursorPt ? [...dPts, state.dissection.cursorPt] : [...dPts];
+      const previewImgPts =
+        state.dissection.isFreehandDrag && state.dissection.cursorPt && dPts.length
+          ? [...dPts, state.dissection.cursorPt]
+          : [...dPts];
       const activeCol =
         (det?.compartments || []).find((c) => c.name === state.dissection.activeComp)?.color || "#3b82f6";
       if (previewImgPts.length >= 1) {
@@ -6343,35 +6485,33 @@
         if (scr.length >= 3) {
           const ptsAttr = scr.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
           parts.push(
-            `<polygon points="${ptsAttr}" fill="${esc(activeCol)}" fill-opacity="0.22" stroke="${esc(activeCol)}" stroke-width="2.3" stroke-dasharray="5,4" />`
+            `<polygon points="${ptsAttr}" fill="${esc(activeCol)}" fill-opacity="0.20" stroke="${esc(activeCol)}" stroke-width="1.4" stroke-dasharray="4,4" />`,
+            `<polyline points="${ptsAttr}" fill="none" stroke="${esc(activeCol)}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" />`
           );
         } else if (scr.length === 2) {
           parts.push(
-            `<line x1="${scr[0][0].toFixed(1)}" y1="${scr[0][1].toFixed(1)}" x2="${scr[1][0].toFixed(1)}" y2="${scr[1][1].toFixed(1)}" stroke="${esc(activeCol)}" stroke-width="2.3" stroke-dasharray="5,4" />`
+            `<line x1="${scr[0][0].toFixed(1)}" y1="${scr[0][1].toFixed(1)}" x2="${scr[1][0].toFixed(1)}" y2="${scr[1][1].toFixed(1)}" stroke="${esc(activeCol)}" stroke-width="2.5" stroke-linecap="round" />`
           );
         }
-        dPts.forEach(([ix, iy], idx) => {
-          const sp = imagePtToScreen(ix, iy);
-          if (sp) {
-            parts.push(
-              `<circle cx="${sp[0].toFixed(1)}" cy="${sp[1].toFixed(1)}" r="${idx === 0 ? "5.5" : "3.8"}" fill="${idx === 0 ? "#ffffff" : esc(activeCol)}" stroke="#111" stroke-width="1.5" />`
-            );
-          }
-        });
+        if (scr.length >= 1) {
+          parts.push(
+            `<circle cx="${scr[0][0].toFixed(1)}" cy="${scr[0][1].toFixed(1)}" r="4.5" fill="#ffffff" stroke="${esc(activeCol)}" stroke-width="2" />`
+          );
+        }
       }
       if (hudDraft) {
         hudDraft.hidden = false;
         const px2 = calcRingAreaPx2(previewImgPts);
         const um2 = info?.mpp_x && info?.mpp_y ? px2 * info.mpp_x * info.mpp_y : null;
         const targetLabel = state.dissection.redrawTargetId
-          ? `Redrawing selected contour`
+          ? `Retracing selected contour`
           : state.dissection.traceSampleId
           ? `Tracing ${state.dissection.traceSampleId}`
-          : `Drawing ${state.dissection.activeComp}`;
+          : `Freehand ${state.dissection.activeComp}`;
         hudDraft.textContent =
           previewImgPts.length >= 3
-            ? `${targetLabel}: ${fmtAreaUm2(um2, px2)} · Enter / dbl-click to save · Esc cancel`
-            : `${targetLabel} · Click vertices (or Shift+drag freehand) · Esc cancel`;
+            ? `${targetLabel}: ${fmtAreaUm2(um2, px2)} · Release to save · Esc cancel`
+            : `${targetLabel} · Press & drag freehand around contour · Esc cancel`;
       }
     } else if (hudDraft) {
       hudDraft.hidden = true;
@@ -6483,14 +6623,15 @@
           <div class="spacer"></div>
           <button type="button" class="histo-icon-btn" id="dv-btn-fs">${state.dissection.fullscreen ? "Exit Full" : "&#9974; Full"}</button>
         </div>
-        <div style="flex:1;background:#141417;display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:auto;padding:14px;gap:10px">
+        <div style="flex:1;background:#141417;display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:hidden;padding:14px;gap:10px">
           ${
             cap
-              ? `<img src="${esc(cap.full_url)}" alt="${esc(cap.label)}" style="max-width:100%;max-height:100%;object-fit:contain;border-radius:8px" />`
+              ? `<img src="${esc(cap.full_url)}" data-ds-xf-img="${esc(blk.block_key)}" alt="${esc(cap.label)}" style="max-width:100%;max-height:100%;object-fit:contain;border-radius:8px" />`
               : `<div style="color:#aaa;font-size:13px">No exported LMD TIFF image found on disk for ${esc(selTube?.sample_id || blk.block_id)}.</div>`
           }
         </div>
       `;
+      _bindDissectXfScope(centerEl, blk.block_key);
       centerEl.querySelector("#dv-prev-blk")?.addEventListener("click", () => stepDissectBlock(-1));
       centerEl.querySelector("#dv-next-blk")?.addEventListener("click", () => stepDissectBlock(1));
       centerEl.querySelector("#dv-btn-fs")?.addEventListener("click", () => {
@@ -6537,8 +6678,8 @@
           ${compOpts}
           <option value="__CUSTOM__">+ Custom…</option>
         </select>
-        <button type="button" class="histo-icon-btn ${state.dissection.drawMode && !state.dissection.redrawTargetId ? "active" : ""}" id="dv-btn-draw" title="Draw new dissected ROI polygon or Shift+drag freehand (P)">&#9998; Draw ROI</button>
-        <button type="button" class="histo-icon-btn ${state.dissection.redrawTargetId ? "active" : ""}" id="dv-btn-redraw" title="Re-trace polygon for selected tube while keeping its Sample ID &amp; metadata" ${state.dissection.selectedRoiId ? "" : "disabled"}>&#8635; Redraw</button>
+        <button type="button" class="histo-icon-btn ${state.dissection.drawMode && !state.dissection.redrawTargetId ? "active" : ""}" id="dv-btn-draw" title="Press &amp; drag freehand to trace new dissected ROI (P)">&#9998; Draw ROI</button>
+        <button type="button" class="histo-icon-btn ${state.dissection.redrawTargetId ? "active" : ""}" id="dv-btn-redraw" title="Press &amp; drag freehand to retrace contour for selected tube while keeping its Sample ID &amp; metadata" ${state.dissection.selectedRoiId ? "" : "disabled"}>&#8635; Retrace</button>
         <button type="button" class="histo-icon-btn ${state.dissection.layersOpen ? "active" : ""}" id="dv-btn-layers" title="Toggle consensus / histoplus layers (H)">${ovCnt ? `Layers (${ovCnt})` : "Layers"}</button>
         <button type="button" class="histo-icon-btn" id="dv-btn-fs" title="Toggle Full Screen (F)">${state.dissection.fullscreen ? "Exit Full" : "&#9974; Full"}</button>
       </div>
@@ -6606,48 +6747,76 @@
 
     const svgEl = centerEl.querySelector("#dissect-svg-layer");
     const stageWrap = centerEl.querySelector("#dissect-stage-wrap");
-    svgEl.addEventListener("mousedown", (e) => {
-      if (!state.dissection.drawMode || e.button !== 0 || e.detail >= 2) return;
+    let activePtrId = null;
+
+    svgEl.addEventListener("pointerdown", (e) => {
+      if (!state.dissection.drawMode || e.button !== 0) return;
       const pt = screenEventToImagePt(e, stageWrap, info);
       if (!pt) return;
-      if (e.shiftKey) {
-        state.dissection.isFreehandDrag = true;
-        state.dissection.draftPts = [pt];
-        e.preventDefault();
-        return;
-      }
-      if (state.dissection.draftPts.length >= 3) {
-        const sp0 = imagePtToScreen(state.dissection.draftPts[0][0], state.dissection.draftPts[0][1]);
-        const rect = stageWrap.getBoundingClientRect();
-        if (sp0 && Math.hypot(e.clientX - rect.left - sp0[0], e.clientY - rect.top - sp0[1]) <= 12) {
-          e.preventDefault();
-          finishDissectDraftPolygon();
-          return;
-        }
-      }
-      state.dissection.draftPts.push(pt);
+      e.preventDefault();
+      activePtrId = e.pointerId;
+      try {
+        svgEl.setPointerCapture(e.pointerId);
+      } catch (_) {}
+      state.dissection.isFreehandDrag = true;
+      state.dissection.draftPts = [pt];
+      state.dissection.cursorPt = pt;
       redrawDissectSvgAndHud();
     });
 
-    svgEl.addEventListener("mousemove", (e) => {
+    svgEl.addEventListener("pointermove", (e) => {
       if (!state.dissection.drawMode) return;
       const pt = screenEventToImagePt(e, stageWrap, info);
       if (!pt) return;
       state.dissection.cursorPt = pt;
-      if (state.dissection.isFreehandDrag) {
+      if (state.dissection.isFreehandDrag && (activePtrId == null || e.pointerId === activePtrId)) {
         const last = state.dissection.draftPts[state.dissection.draftPts.length - 1];
-        if (!last || Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= 4) {
+        const rect = stageWrap.getBoundingClientRect();
+        const lastScr = last ? imagePtToScreen(last[0], last[1]) : null;
+        const scrDist = lastScr
+          ? Math.hypot(e.clientX - rect.left - lastScr[0], e.clientY - rect.top - lastScr[1])
+          : Infinity;
+        const imgDist = last ? Math.hypot(pt[0] - last[0], pt[1] - last[1]) : Infinity;
+        if (scrDist >= 2.5 && imgDist >= 0.5) {
           state.dissection.draftPts.push(pt);
         }
       }
       redrawDissectSvgAndHud();
     });
 
-    svgEl.addEventListener("dblclick", (e) => {
-      if (!state.dissection.drawMode) return;
-      e.preventDefault();
-      if (state.dissection.draftPts.length >= 3) finishDissectDraftPolygon();
-    });
+    const finishFreehandPointer = (e, cancelled = false) => {
+      if (!state.dissection.isFreehandDrag) return;
+      if (activePtrId != null && e.pointerId !== activePtrId) return;
+      try {
+        if (svgEl.hasPointerCapture(e.pointerId)) svgEl.releasePointerCapture(e.pointerId);
+      } catch (_) {}
+      activePtrId = null;
+      state.dissection.isFreehandDrag = false;
+      if (cancelled || !state.dissection.drawMode) {
+        state.dissection.draftPts = [];
+        state.dissection.cursorPt = null;
+        redrawDissectSvgAndHud();
+        return;
+      }
+      const pt = screenEventToImagePt(e, stageWrap, info);
+      if (pt && state.dissection.draftPts.length) {
+        const last = state.dissection.draftPts[state.dissection.draftPts.length - 1];
+        if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= 0.5) {
+          state.dissection.draftPts.push(pt);
+        }
+      }
+      if (state.dissection.draftPts.length >= 3 && calcRingAreaPx2(state.dissection.draftPts) >= 1.0) {
+        finishDissectDraftPolygon();
+      } else {
+        state.dissection.draftPts = [];
+        state.dissection.cursorPt = null;
+        redrawDissectSvgAndHud();
+        toast("Press and drag freehand around the contour to trace");
+      }
+    };
+
+    svgEl.addEventListener("pointerup", (e) => finishFreehandPointer(e, false));
+    svgEl.addEventListener("pointercancel", (e) => finishFreehandPointer(e, true));
 
     renderDissectLayersInspector();
 
@@ -6751,10 +6920,9 @@
     const activeSid = state.dissection.selectedSampleId || selRoi?.sample_id || tubes[0]?.sample_id || "";
     const selTube = tubes.find((t) => t.sample_id === activeSid) || tubes[0] || null;
 
-    // Build available media tabs for selected tube / slide
+    // Build available media tabs for selected tube (Before / After / Cap only)
+    const bkey = det.block.block_key;
     const mediaOpts = [];
-    const qcUrl = selTube?.qc_detail_url || selRoi?.qc_detail_url || "";
-    if (qcUrl) mediaOpts.push({ key: "qc", label: "Warped QC", url: qcUrl, fullUrl: qcUrl });
     for (const role of ["before", "after", "cap"]) {
       const roleCaps = (selTube?.captures || []).filter((c) => c.role === role);
       roleCaps.forEach((c, idx) => {
@@ -6765,9 +6933,6 @@
           fullUrl: c.full_url,
         });
       });
-    }
-    if (det.qc_overview_url) {
-      mediaOpts.push({ key: "overview", label: "Slide Map", url: det.qc_overview_url, fullUrl: det.qc_overview_url });
     }
 
     let activeMedia = mediaOpts.find((m) => m.key === state.dissection.mediaTab || m.key.startsWith(`${state.dissection.mediaTab}:`));
@@ -6812,8 +6977,9 @@
                     .join("")}
                 </div>
                 <div class="dissect-media-img-wrap" id="ds-media-zoom" title="Click to enlarge full-resolution capture">
-                  <img src="${esc(activeMedia.url)}" alt="${esc(activeMedia.label)}" />
+                  <img src="${esc(activeMedia.url)}" data-ds-xf-img="${esc(bkey)}" alt="${esc(activeMedia.label)}" />
                 </div>
+                ${_renderDissectXfBarHtml(bkey)}
               </div>`
             : `<div class="muted" style="padding:10px;border-radius:8px;background:var(--sidebar);font-size:11.5px">No exported LMD Before/After/Cap images matched for this block yet.</div>`
         }
@@ -6866,7 +7032,7 @@
                     : ""
                 }
                 <button type="button" class="mini-btn" data-droi-fly="${esc(r.id)}" title="Zoom to contour &amp; show LMD images" style="padding:2px 5px;min-height:22px">&#8982;</button>
-                <button type="button" class="mini-btn" data-droi-redraw="${esc(r.id)}" title="Re-trace polygon on WSI" style="padding:2px 5px;min-height:22px">&#8635;</button>
+                <button type="button" class="mini-btn" data-droi-redraw="${esc(r.id)}" title="Freehand retrace contour on WSI" style="padding:2px 5px;min-height:22px">&#8635;</button>
                 <button type="button" class="mini-btn" data-droi-del="${esc(r.id)}" title="Delete contour" style="padding:2px 5px;min-height:22px">&times;</button>
               </div>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
@@ -6939,13 +7105,17 @@
       if (!activeMedia) return;
       openSheet(
         `${selTube?.sample_id || det.block.block_id} — ${activeMedia.label}`,
-        `<div style="background:#141417;border-radius:10px;padding:8px;display:flex;justify-content:center;max-height:78vh;overflow:auto">
-          <img src="${esc(activeMedia.fullUrl)}" alt="${esc(activeMedia.label)}" style="max-width:100%;height:auto;object-fit:contain" />
+        `<div class="dissect-modal-media">
+          <div class="dissect-modal-img-stage">
+            <img src="${esc(activeMedia.fullUrl)}" data-ds-xf-img="${esc(bkey)}" alt="${esc(activeMedia.label)}" />
+          </div>
+          ${_renderDissectXfBarHtml(bkey)}
         </div>`,
-        null,
+        (root) => _bindDissectXfScope(root, bkey),
         true
       );
     });
+    _bindDissectXfScope(rp, bkey);
 
     rp.querySelector("#ds-all-vis")?.addEventListener("change", (e) => {
       state.dissection.showAnnotations = e.target.checked;
@@ -6959,7 +7129,7 @@
           traceSampleId: btn.dataset.dsTrace,
           compartment: btn.dataset.dsTcomp || state.dissection.activeComp,
         });
-        toast(`Click on the H&E slide to trace ${btn.dataset.dsTrace}`);
+        toast(`Drag freehand on the H&E slide to trace ${btn.dataset.dsTrace}`);
       })
     );
 
@@ -6997,7 +7167,7 @@
         state.dissection.selectedRoiId = hit.id;
         flyToRoi(hit);
         toggleDissectDrawMode(true, { redrawId: hit.id, compartment: hit.compartment });
-        toast(`Trace replacement contour for ${hit.name}`);
+        toast(`Drag freehand on the H&E slide to retrace ${hit.name}`);
       })
     );
 

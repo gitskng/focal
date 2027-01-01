@@ -2781,9 +2781,14 @@ button.comp-pill.selected {
   z-index: 4;
 }
 
+.histo-svg-layer * {
+  pointer-events: none;
+}
+
 .histo-svg-layer.is-drawing {
   pointer-events: all;
   cursor: crosshair;
+  touch-action: none;
 }
 
 .histo-hud-tl {
@@ -3086,8 +3091,9 @@ button.comp-pill.selected {
 
 .dissect-media-img-wrap {
   position: relative;
-  min-height: 185px;
-  max-height: 250px;
+  height: 226px;
+  padding: 4px;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3097,9 +3103,120 @@ button.comp-pill.selected {
 
 .dissect-media-img-wrap img {
   max-width: 100%;
-  max-height: 246px;
+  max-height: 100%;
+  width: auto;
+  height: auto;
   object-fit: contain;
   display: block;
+  transform-origin: center center;
+}
+
+.dissect-xf-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  background: var(--sidebar);
+  border-top: 1px solid var(--line);
+}
+
+.dissect-xf-btn {
+  width: 24px;
+  height: 23px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid var(--edge);
+  background: var(--paper);
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.dissect-xf-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.dissect-xf-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+
+.dissect-xf-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.dissect-xf-range {
+  flex: 1;
+  min-width: 60px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.dissect-xf-deg-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--edge);
+  background: var(--paper);
+  font-size: 11px;
+  color: var(--mute);
+  flex-shrink: 0;
+}
+
+.dissect-xf-num {
+  width: 44px;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  padding: 0;
+  outline: none;
+  -moz-appearance: textfield;
+}
+
+.dissect-xf-num::-webkit-outer-spin-button,
+.dissect-xf-num::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.dissect-modal-media {
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: #141417;
+}
+
+.dissect-modal-img-stage {
+  height: min(68vh, 680px);
+  padding: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #141417;
+}
+
+.dissect-modal-img-stage img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  display: block;
+  transform-origin: center center;
 }
 
 .dissect-tier-badge {
