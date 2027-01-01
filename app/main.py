@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, cloud_sync, db, markdown_sop, sync, wsi
 
-APP_VERSION = "0.8.1"
+APP_VERSION = "0.9.0"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -945,6 +945,74 @@ async def api_save_histo_annotations(slug: str, slide_id: str, request: Request)
         if not isinstance(body, dict) or not isinstance(body.get("items"), list):
             raise ValueError("Payload must include an 'items' list")
         return wsi.save_slide_annotations(slug, slide_id, body["items"])
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+# --- Dedicated Dissection Workspace (Registered WSI Polygons + Mapped LMD Images) ---
+
+
+@app.get("/api/dissection/overview")
+def api_get_dissection_overview(refresh: bool = False):
+    try:
+        return wsi.get_dissection_overview(refresh=refresh)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.put("/api/dissection/config")
+async def api_save_dissection_config(request: Request):
+    body = await request.json()
+    try:
+        wsi.save_dissection_workspace_config(body if isinstance(body, dict) else {})
+        return wsi.get_dissection_overview(refresh=True)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/dissection/blocks/{block_key:path}/annotations")
+def api_get_dissection_block_annotations(block_key: str):
+    try:
+        return wsi.get_dissection_block_detail(block_key)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.put("/api/dissection/blocks/{block_key:path}/annotations")
+async def api_save_dissection_block_annotations(block_key: str, request: Request):
+    body = await request.json()
+    try:
+        if not isinstance(body, dict):
+            raise ValueError("Invalid JSON payload")
+        action = str(body.get("action") or "").strip()
+        items = body.get("items")
+        return wsi.save_dissection_block_annotations(block_key, items=items, action=action)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/dissection/blocks/{block_key:path}")
+def api_get_dissection_block_detail(block_key: str):
+    try:
+        return wsi.get_dissection_block_detail(block_key)
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/dissection/media/mapped/{rel_path:path}")
+def api_get_dissection_mapped_image(rel_path: str, max_dim: int = 1500):
+    try:
+        jpg = wsi.render_dissection_mapped_image_jpeg(rel_path, max_dim=max_dim)
+        return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+    except Exception as exc:
+        raise _handle_err(exc)
+
+
+@app.get("/api/dissection/media/qc/{rel_path:path}")
+def api_get_dissection_qc_image(rel_path: str):
+    try:
+        jpg = wsi.read_dissection_qc_image_bytes(rel_path)
+        return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
     except Exception as exc:
         raise _handle_err(exc)
 

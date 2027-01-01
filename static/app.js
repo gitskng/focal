@@ -202,15 +202,34 @@
       sideOpen: false,
       patientSlides: [],
       slideInfo: null,
-      annotations: [],
-      compartments: [],
-      activeComp: "",
+      activeOverlays: new Set(),
+      overlayMeta: {},
+      hiddenOverlayClasses: new Set(),
+      overlayOpacity: 0.3,
+      hitFeature: null,
+    },
+    dissection: {
+      overview: null,
+      loadingOverview: false,
+      projectFilter: "__ALL__",
+      modeFilter: "wsi_overlaid",
+      selectedBlockKey: "",
+      detail: null,
+      loadingDetailKey: "",
+      selectedRoiId: "",
+      selectedSampleId: "",
+      mediaTab: "qc",
+      captureIdx: 0,
       showAnnotations: true,
       drawMode: false,
+      redrawTargetId: "",
+      traceSampleId: "",
       draftPts: [],
       cursorPt: null,
       isFreehandDrag: false,
-      selectedRoiId: "",
+      activeComp: "",
+      fullscreen: false,
+      layersOpen: false,
       activeOverlays: new Set(),
       overlayMeta: {},
       hiddenOverlayClasses: new Set(),
@@ -369,6 +388,7 @@
 
   function showAuthScreen(setupRequired) {
     destroyHistoOsd(true);
+    destroyDissectOsd(true);
     closeSheet();
     $("#shell").hidden = true;
     $("#auth-screen").hidden = false;
@@ -549,8 +569,24 @@
     if (state.subProtocol) {
       await loadProtocolDetail(state.subProtocol.slug, false);
     }
+    if (state.view === "dissection" && !state.cloudLite) {
+      await loadDissectionOverview();
+    } else if (!state.cloudLite && !state.dissection.overview) {
+      loadDissectionOverview().then(() => renderChrome()).catch(() => {});
+    }
     renderChrome();
     renderCanvas();
+  }
+
+  async function loadDissectionOverview(refresh = false) {
+    if (state.cloudLite) return null;
+    state.dissection.loadingOverview = true;
+    try {
+      state.dissection.overview = await api(`/api/dissection/overview${refresh ? "?refresh=true" : ""}`);
+      return state.dissection.overview;
+    } finally {
+      state.dissection.loadingOverview = false;
+    }
   }
 
   async function loadProjectRnaseq(slug) {
@@ -601,6 +637,8 @@
     closeDissectPopover();
     const normView = view === "rnaseq" ? "lcm" : view;
     const prevProj = state.subProject;
+    if (normView !== "projects") destroyHistoOsd(true);
+    if (normView !== "dissection") destroyDissectOsd(false);
     state.view = normView;
     state.subProject = opts.subProject || null;
     if (state.subProject && state.subProject !== prevProj) {
@@ -625,9 +663,14 @@
     if (opts.rnaProject !== undefined) state.rnaProject = opts.rnaProject;
     if (opts.rnaStatus !== undefined) state.rnaStatus = opts.rnaStatus;
     if (opts.rnaType !== undefined) state.rnaType = opts.rnaType;
+    if (opts.dissectProject !== undefined) state.dissection.projectFilter = opts.dissectProject;
+    if (opts.dissectBlockKey !== undefined) state.dissection.selectedBlockKey = opts.dissectBlockKey;
     $("#shell").classList.remove("drawer-open");
     const jobs = [loadRnaseq()];
     if (state.subProject) jobs.push(loadProjectRnaseq(state.subProject));
+    if (normView === "dissection" && !state.cloudLite && !state.dissection.overview) {
+      jobs.push(loadDissectionOverview());
+    }
     Promise.all(jobs).then(() => {
       renderChrome();
       renderCanvas();
@@ -655,6 +698,12 @@
     $("#cnt-projects").className = `nav-cnt ${state.cloudLite ? "" : (hasBlockers ? "warn" : "")}`;
     $("#cnt-lcm").textContent = rnaTotal ? rnaTotal.toLocaleString() : "";
     $("#cnt-lcm").className = "nav-cnt";
+    const disCntEl = $("#cnt-dissection");
+    if (disCntEl) {
+      const disOverlaid = state.dissection.overview?.summary?.wsi_overlaid_blocks || 0;
+      disCntEl.textContent = state.cloudLite ? "VPN" : (disOverlaid ? disOverlaid.toLocaleString() : "");
+      disCntEl.className = "nav-cnt";
+    }
     $("#cnt-protocols").textContent = b.active_runs.length ? "●" : "";
     $("#cnt-protocols").className = `nav-cnt ${b.active_runs.length ? "accent" : ""}`;
 
@@ -696,6 +745,14 @@
     } else if (state.view === "lcm") {
       crumb.innerHTML = `<strong>RNA-Seq</strong>`;
       pBtn.innerHTML = `<svg class="icon"><use href="#i-plus" /></svg><span>Add Library</span>`;
+    } else if (state.view === "dissection") {
+      if (state.cloudLite) {
+        crumb.innerHTML = `<strong>Dissection</strong> <span class="chip amber" style="margin-left:6px">VPN Required</span>`;
+        pBtn.innerHTML = `<span>Back to Tasks</span>`;
+      } else {
+        crumb.innerHTML = `<strong>Dissection</strong>`;
+        pBtn.innerHTML = `<svg class="icon"><use href="#i-sync" /></svg><span>Mapping Folders…</span>`;
+      }
     } else if (state.view === "protocols") {
       if (state.subProtocol) {
         crumb.innerHTML = `<button class="crumb-back" id="btn-back-sops"><svg class="icon"><use href="#i-back" /></svg><span>Protocols</span></button><strong>${esc(state.subProtocol.title)}</strong>`;
@@ -728,17 +785,23 @@
         (state.projectTab || "overview") === "lcm" &&
         state.histo.openBlockId
     );
-    if (!isHistoSplitOpen) {
+    if (!isHistoSplitOpen && state.view !== "dissection") {
       destroyHistoOsd(false);
     }
+    if (state.view !== "dissection") {
+      destroyDissectOsd(false);
+    }
     const isProjectsGrid = state.view === "projects" && !state.subProject;
+    const isDissection = state.view === "dissection";
     const isWide =
       isProjectsGrid ||
+      isDissection ||
       state.view === "lcm" ||
       (state.view === "projects" && state.subProject && (state.projectTab === "reports" || state.projectTab === "lcm")) ||
       (state.view === "protocols" && state.subProtocol?.format === "html");
     canvas.classList.toggle("wide", Boolean(isWide));
     canvas.classList.toggle("histo-split-open", isHistoSplitOpen);
+    canvas.classList.toggle("dissect-wide", isDissection && !state.cloudLite);
     canvas.classList.toggle("projects-fill", Boolean(isProjectsGrid));
 
     if (state.view === "today") renderToday(canvas);
@@ -747,6 +810,7 @@
       if (state.subProject) renderProjectDetail(canvas, state.subProject);
       else renderProjectsOverview(canvas);
     } else if (state.view === "lcm") renderLcm(canvas);
+    else if (state.view === "dissection") renderDissection(canvas);
     else if (state.view === "protocols") {
       if (state.subProtocol) renderProtocolRunner(canvas);
       else renderProtocolsGallery(canvas);
@@ -2356,7 +2420,7 @@
     const hasQueue = (b) => Object.values(b.dissection_queue || {}).some((v) => Number(v) > 0);
     const histoSummary = sum.histo || { patient_summary: {} };
     const histoMap = histoSummary.patient_summary || {};
-    const hasHisto = (b) => Boolean(histoMap[b.block_id]?.has_slides);
+    const hasHisto = (b) => Boolean((histoMap[b.block_id]?.wsi_count || 0) > 0);
     const histoCnt = patients.filter(hasHisto).length;
     const completeCnt = patients.filter((b) => b.dissection_complete).length;
     const incompleteCnt = patients.length - completeCnt;
@@ -2488,18 +2552,12 @@
         }
 
         const isPrioQueued = hasQueue(pat) && Boolean(pat.dissection_priority);
-        const heCellHtml = hInfo
-          ? (() => {
-              const tags = [];
-              if (hInfo.wsi_count > 0) tags.push("H&E");
-              if (hInfo.lmd_count > 0) tags.push(`${hInfo.wsi_count ? "+" : ""}${hInfo.lmd_count} LMD`);
-              if (hInfo.annotation_count > 0) tags.push(`${hInfo.annotation_count} ROI`);
-              return `<button type="button" class="pat-he-btn ${isViewingHisto ? "is-active" : ""}" data-open-he="${esc(pat.block_id)}" title="Open H&E &amp; LMD slide viewer for ${esc(pat.block_id)}">
-                <span>&#128300; ${esc(tags[0] || "Slide")}</span>
-                ${tags.length > 1 ? `<span class="pat-he-sub">· ${esc(tags.slice(1).join(" · "))}</span>` : ""}
-              </button>`;
-            })()
-          : `<span class="pat-zero">—</span>`;
+        const heCellHtml =
+          hInfo && hInfo.wsi_count > 0
+            ? `<button type="button" class="pat-he-btn ${isViewingHisto ? "is-active" : ""}" data-open-he="${esc(pat.block_id)}" title="Open H&E slide viewer for ${esc(pat.block_id)}">
+                <span>&#128300; H&amp;E</span>
+              </button>`
+            : `<span class="pat-zero">—</span>`;
 
         return `<tr class="blk-row ${pat.dissection_complete ? "is-complete" : ""} ${isPrioQueued ? "is-priority-queued" : ""} ${isViewingHisto ? "is-viewing-histo" : ""}" data-blk-row="${esc(pat.block_id)}">
           <td>
@@ -2564,7 +2622,7 @@
                         <tr>
                           <th rowspan="2">Patient ID</th>
                           <th rowspan="2">Patient Type</th>
-                          <th rowspan="2">H&amp;E / LMD</th>
+                          <th rowspan="2">H&amp;E</th>
                           <th colspan="${cols.length}" class="comp-group-th">Compartments <span class="muted" style="font-weight:450;font-size:11px">(usable / recorded)</span></th>
                           <th rowspan="2">Queue Dissection</th>
                           <th rowspan="2" style="text-align:center">Complete</th>
@@ -4509,6 +4567,9 @@
           state.rnaProject && state.rnaProject !== "__ALL__" ? state.rnaProject : "",
           state.rnaType === "BULK" ? "BULK" : "LCM"
         );
+      } else if (state.view === "dissection") {
+        if (state.cloudLite) navigate("today");
+        else openDissectionConfigSheet();
       } else if (state.view === "protocols") {
         if (state.subProtocol) {
           if (state.subProtocol.format === "html") {
@@ -4699,6 +4760,10 @@
         (state.projectTab || "overview") === "lcm" &&
         Boolean(state.histo.openBlockId) &&
         !modalOpen;
+      const dissectOpen =
+        state.view === "dissection" &&
+        !state.cloudLite &&
+        !modalOpen;
 
       if (e.key === "/" && !inField && !modalOpen) {
         e.preventDefault();
@@ -4709,24 +4774,17 @@
       if (histoOpen && !inField) {
         if (e.key === "Escape") {
           e.preventDefault();
-          if (state.histo.draftPts.length || state.histo.drawMode) {
-            cancelHistoDraft();
-          } else if (state.histo.hitFeature) {
+          if (state.histo.hitFeature) {
             state.histo.hitFeature = null;
             redrawHistoSvgAndHud();
           } else if (state.histo.fullscreen) {
             state.histo.fullscreen = false;
             document.querySelector("#histo-viewer-pane")?.classList.remove("is-fullscreen");
             const fsBtn = document.querySelector("#hv-btn-fs");
-            if (fsBtn) fsBtn.textContent = "⛶ Full";
+            if (fsBtn) fsBtn.innerHTML = "&#9974; Full";
           } else {
             closeHistoViewer();
           }
-          return;
-        }
-        if (e.key === "Enter" && state.histo.drawMode && state.histo.draftPts.length >= 3) {
-          e.preventDefault();
-          finishHistoDraftPolygon();
           return;
         }
         if (e.key === "0" && osdViewer) {
@@ -4734,21 +4792,9 @@
           osdViewer.viewport.goHome();
           return;
         }
-        if ((e.key === "p" || e.key === "P") && !e.metaKey && !e.ctrlKey) {
-          e.preventDefault();
-          toggleHistoDrawMode();
-          return;
-        }
         if ((e.key === "f" || e.key === "F") && !e.metaKey && !e.ctrlKey) {
           e.preventDefault();
           document.querySelector("#hv-btn-fs")?.click();
-          return;
-        }
-        if ((e.key === "v" || e.key === "V") && !e.metaKey && !e.ctrlKey) {
-          e.preventDefault();
-          state.histo.showAnnotations = !state.histo.showAnnotations;
-          redrawHistoSvgAndHud();
-          renderHistoInspector();
           return;
         }
         if ((e.key === "h" || e.key === "H") && !e.metaKey && !e.ctrlKey) {
@@ -4759,6 +4805,61 @@
         if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
           e.preventDefault();
           stepHistoPatient(e.key === "ArrowRight" ? 1 : -1);
+          return;
+        }
+      }
+
+      if (dissectOpen && !inField) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          if (state.dissection.drawMode || state.dissection.draftPts.length) {
+            cancelDissectDraft();
+          } else if (state.dissection.hitFeature) {
+            state.dissection.hitFeature = null;
+            redrawDissectSvgAndHud();
+          } else if (state.dissection.fullscreen) {
+            state.dissection.fullscreen = false;
+            document.querySelector("#dissect-workstation")?.classList.remove("is-fullscreen");
+            const fsBtn = document.querySelector("#dv-btn-fs");
+            if (fsBtn) fsBtn.innerHTML = "&#9974; Full";
+          }
+          return;
+        }
+        if (e.key === "Enter" && state.dissection.drawMode && state.dissection.draftPts.length >= 3) {
+          e.preventDefault();
+          finishDissectDraftPolygon();
+          return;
+        }
+        if (e.key === "0" && osdViewer) {
+          e.preventDefault();
+          osdViewer.viewport.goHome();
+          return;
+        }
+        if ((e.key === "p" || e.key === "P") && !e.metaKey && !e.ctrlKey) {
+          e.preventDefault();
+          toggleDissectDrawMode();
+          return;
+        }
+        if ((e.key === "v" || e.key === "V") && !e.metaKey && !e.ctrlKey) {
+          e.preventDefault();
+          state.dissection.showAnnotations = !state.dissection.showAnnotations;
+          redrawDissectSvgAndHud();
+          renderDissectRightPane();
+          return;
+        }
+        if ((e.key === "h" || e.key === "H") && !e.metaKey && !e.ctrlKey) {
+          e.preventDefault();
+          toggleAllDissectOverlays();
+          return;
+        }
+        if ((e.key === "f" || e.key === "F") && !e.metaKey && !e.ctrlKey) {
+          e.preventDefault();
+          document.querySelector("#dv-btn-fs")?.click();
+          return;
+        }
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault();
+          stepDissectBlock(e.key === "ArrowRight" ? 1 : -1);
           return;
         }
       }
@@ -4778,12 +4879,12 @@
       }
     });
 
-    // Global freehand ROI mouseup handler (registered once to avoid per-slide listener leaks)
+    // Global freehand ROI mouseup handler for Dissection annotation editor
     window.addEventListener("mouseup", () => {
-      if (state.histo.isFreehandDrag) {
-        state.histo.isFreehandDrag = false;
-        if (state.histo.draftPts.length >= 3) {
-          finishHistoDraftPolygon();
+      if (state.dissection.isFreehandDrag) {
+        state.dissection.isFreehandDrag = false;
+        if (state.dissection.draftPts.length >= 3) {
+          finishDissectDraftPolygon();
         }
       }
     });
@@ -4828,13 +4929,14 @@
   }
 
   /* =========================================================
-     PEEK-POWERED WHOLE-SLIDE H&E, LMD & GEOJSON VIEWER (v0.8.1)
+     SHARED OPENSEADRAGON 4.1.1 HELPERS & GEOMETRY
      ========================================================= */
   let _osdLoadPromise = null;
   let osdViewer = null;
   let osdOverlayTiledImage = null;
   let _activeOsdSlideKey = "";
   let _histoLoadSeq = 0;
+  let _dissectLoadSeq = 0;
   let _osdOverlayToken = 0;
   let _histoHitSeq = 0;
 
@@ -4843,7 +4945,7 @@
     if (_osdLoadPromise) return _osdLoadPromise;
     _osdLoadPromise = new Promise((resolve, reject) => {
       const s = document.createElement("script");
-      s.src = "/static/vendor/openseadragon.min.js?v=0.8.1";
+      s.src = "/static/vendor/openseadragon.min.js?v=0.9.0";
       s.onload = () =>
         window.OpenSeadragon ? resolve(window.OpenSeadragon) : reject(new Error("OpenSeadragon failed to initialize"));
       s.onerror = () => {
@@ -4859,41 +4961,17 @@
     return osdViewer && osdViewer.world && osdViewer.world.getItemCount() > 0 ? osdViewer.world.getItemAt(0) : null;
   }
 
-  function destroyHistoOsd(resetOpen = false) {
-    ++_osdOverlayToken;
-    ++_histoHitSeq;
-    if (osdViewer) {
-      try {
-        osdViewer.destroy();
-      } catch (_) {}
-      osdViewer = null;
+  function _dropExtraOsdOverlayLayers(keepItem = null) {
+    if (!osdViewer || !osdViewer.world) return;
+    const base = _getOsdBaseItem();
+    for (let i = osdViewer.world.getItemCount() - 1; i >= 1; i--) {
+      const it = osdViewer.world.getItemAt(i);
+      if (it && it !== base && it !== keepItem) {
+        try {
+          osdViewer.world.removeItem(it);
+        } catch (_) {}
+      }
     }
-    osdOverlayTiledImage = null;
-    _activeOsdSlideKey = "";
-    if (resetOpen) {
-      ++_histoLoadSeq;
-      state.histo.openBlockId = "";
-      state.histo.slideId = "";
-      state.histo.loadingSlideId = "";
-      state.histo.loadError = "";
-      state.histo.slideInfo = null;
-      state.histo.patientSlides = [];
-      state.histo.annotations = [];
-      state.histo.fullscreen = false;
-      state.histo.drawMode = false;
-      state.histo.draftPts = [];
-      state.histo.cursorPt = null;
-      state.histo.isFreehandDrag = false;
-      state.histo.selectedRoiId = "";
-      state.histo.hitFeature = null;
-      state.histo.activeOverlays = new Set();
-      state.histo.hiddenOverlayClasses = new Set();
-    }
-  }
-
-  function closeHistoViewer() {
-    destroyHistoOsd(true);
-    renderCanvas();
   }
 
   function urlsafeB64Json(obj) {
@@ -4922,7 +5000,203 @@
     return "0 µm²";
   }
 
-  async function openHistoForPatient(proj, blockId, preferredSlideId = "") {
+  function imagePtToScreen(ix, iy) {
+    const base = _getOsdBaseItem();
+    if (!base) return null;
+    const pt = base.imageToViewerElementCoordinates(new window.OpenSeadragon.Point(ix, iy));
+    return [pt.x, pt.y];
+  }
+
+  function screenEventToImagePt(ev, containerEl, infoObj) {
+    const base = _getOsdBaseItem();
+    if (!base) return null;
+    const rect = containerEl.getBoundingClientRect();
+    const webPt = new window.OpenSeadragon.Point(ev.clientX - rect.left, ev.clientY - rect.top);
+    const imgPt = base.viewerElementToImageCoordinates(webPt);
+    if (!infoObj) return [imgPt.x, imgPt.y];
+    return [
+      Math.max(0, Math.min(infoObj.width, imgPt.x)),
+      Math.max(0, Math.min(infoObj.height, imgPt.y)),
+    ];
+  }
+
+  function _ringsToSvgPath(rings) {
+    const segs = [];
+    for (const ring of rings || []) {
+      const scr = (ring || []).map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
+      if (scr.length < 2) continue;
+      segs.push(
+        `M${scr[0][0].toFixed(1)},${scr[0][1].toFixed(1)}` +
+          scr
+            .slice(1)
+            .map((p) => `L${p[0].toFixed(1)},${p[1].toFixed(1)}`)
+            .join("") +
+          (scr.length >= 3 ? "Z" : "")
+      );
+    }
+    return segs.join(" ");
+  }
+
+  function _pointInRingJs(ring, x, y) {
+    if (!ring || ring.length < 3) return false;
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const xi = ring[i][0], yi = ring[i][1];
+      const xj = ring[j][0], yj = ring[j][1];
+      const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / ((yj - yi) || 1e-12) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  function _pointInMultiPolyJs(polys, x, y) {
+    for (const poly of polys || []) {
+      if (!poly || !poly.length) continue;
+      if (_pointInRingJs(poly[0], x, y)) {
+        let inHole = false;
+        for (let k = 1; k < poly.length; k++) {
+          if (_pointInRingJs(poly[k], x, y)) {
+            inHole = true;
+            break;
+          }
+        }
+        if (!inHole) return true;
+      }
+    }
+    return false;
+  }
+
+  function updateScalebarOnEl(sbEl, info) {
+    const base = _getOsdBaseItem();
+    if (!sbEl || !osdViewer || !osdViewer.viewport || !base || !info) {
+      if (sbEl) sbEl.hidden = true;
+      return;
+    }
+    let imgZoom = 1;
+    try {
+      imgZoom = base.viewportToImageZoom(osdViewer.viewport.getZoom(true));
+    } catch (_) {
+      sbEl.hidden = true;
+      return;
+    }
+    if (!imgZoom || !isFinite(imgZoom) || imgZoom <= 0) {
+      sbEl.hidden = true;
+      return;
+    }
+    sbEl.hidden = false;
+    const zoomLabel = info.objective
+      ? ` · ${(imgZoom * Number(info.objective)).toFixed(1)}&times;`
+      : ` · ${(imgZoom * 100).toFixed(imgZoom < 0.1 ? 1 : 0)}%`;
+    if (info.mpp_x) {
+      const umPerPx = info.mpp_x / imgZoom;
+      const targetUm = umPerPx * 110;
+      const steps = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000, 20000, 50000];
+      const bestUm = steps.find((v) => v >= targetUm * 0.5) || Math.max(1, Math.round(targetUm));
+      const barPx = Math.max(1, Math.round(bestUm / umPerPx));
+      const label = bestUm >= 1000 ? `${bestUm / 1000} mm` : `${bestUm} µm`;
+      sbEl.innerHTML = `<div>${esc(label)}${zoomLabel}</div><div class="histo-scalebar-line" style="width:${barPx}px"></div>`;
+    } else {
+      const pxSpan = Math.max(1, Math.round(100 / imgZoom));
+      sbEl.innerHTML = `<div>${pxSpan.toLocaleString()} px${zoomLabel}</div><div class="histo-scalebar-line" style="width:100px"></div>`;
+    }
+  }
+
+  function flyToRoi(roi) {
+    const base = _getOsdBaseItem();
+    if (!osdViewer || !osdViewer.viewport || !base || !roi?.polys?.length) return;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const poly of roi.polys) {
+      for (const [x, y] of poly[0] || []) {
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+    }
+    if (!isFinite(minX)) return;
+    const padX = Math.max(120, (maxX - minX) * 0.45);
+    const padY = Math.max(120, (maxY - minY) * 0.45);
+    const rect = base.imageToViewportRectangle(
+      minX - padX,
+      minY - padY,
+      maxX - minX + padX * 2,
+      maxY - minY + padY * 2
+    );
+    osdViewer.viewport.fitBounds(rect);
+  }
+
+  function _createStandardOsd(OSD, stageEl, projEnc, slideEnc, info) {
+    return OSD({
+      element: stageEl,
+      showNavigationControl: false,
+      showNavigator: true,
+      navigatorPosition: "BOTTOM_RIGHT",
+      navigatorSizeRatio: 0.145,
+      navigatorMaintainSizeRatio: true,
+      navigatorBackground: "#17181a",
+      navigatorBorderColor: "#ffffff52",
+      navigatorDisplayRegionColor: "#0a84ff",
+      animationTime: 0.25,
+      springStiffness: 9,
+      zoomPerScroll: 1.35,
+      blendTime: 0.06,
+      maxZoomPixelRatio: 4,
+      visibilityRatio: 0.2,
+      constrainDuringPan: false,
+      imageLoaderLimit: 8,
+      timeout: 60000,
+      smoothTileEdgesMinZoom: Infinity,
+      subPixelRoundingForTransparency: OSD.SUBPIXEL_ROUNDING_OCCURRENCES?.ALWAYS,
+      gestureSettingsMouse: { clickToZoom: false, dblClickToZoom: true },
+      tileSources: {
+        width: info.width,
+        height: info.height,
+        tileSize: info.tile_size,
+        tileOverlap: info.overlap,
+        minLevel: 0,
+        maxLevel: info.max_level,
+        getTileUrl: (level, x, y) =>
+          `/api/projects/${projEnc}/histo/slides/${slideEnc}/tiles/${level}/${x}_${y}.jpg`,
+      },
+    });
+  }
+
+  /* =========================================================
+     1. PROJECT -> PATIENT -> H&E VIEWER (#4A: CLEAN VIEWER + LAYERS ONLY)
+     ========================================================= */
+
+  function destroyHistoOsd(resetOpen = false) {
+    ++_osdOverlayToken;
+    ++_histoHitSeq;
+    if (osdViewer && state.view !== "dissection") {
+      try {
+        osdViewer.destroy();
+      } catch (_) {}
+      osdViewer = null;
+      osdOverlayTiledImage = null;
+      _activeOsdSlideKey = "";
+    }
+    if (resetOpen) {
+      ++_histoLoadSeq;
+      state.histo.openBlockId = "";
+      state.histo.slideId = "";
+      state.histo.loadingSlideId = "";
+      state.histo.loadError = "";
+      state.histo.slideInfo = null;
+      state.histo.patientSlides = [];
+      state.histo.fullscreen = false;
+      state.histo.hitFeature = null;
+      state.histo.activeOverlays = new Set();
+      state.histo.hiddenOverlayClasses = new Set();
+    }
+  }
+
+  function closeHistoViewer() {
+    destroyHistoOsd(true);
+    renderCanvas();
+  }
+
+  async function openHistoForPatient(proj, blockId) {
     const reqSeq = ++_histoLoadSeq;
     const wasClosed = !state.histo.openBlockId;
     destroyHistoOsd(false);
@@ -4932,13 +5206,7 @@
     state.histo.loadError = "";
     state.histo.slideInfo = null;
     state.histo.patientSlides = [];
-    state.histo.annotations = [];
-    state.histo.drawMode = false;
-    state.histo.draftPts = [];
-    state.histo.cursorPt = null;
-    state.histo.isFreehandDrag = false;
     state.histo.hitFeature = null;
-    state.histo.selectedRoiId = "";
     state.histo.activeOverlays = new Set();
     state.histo.hiddenOverlayClasses = new Set();
 
@@ -4967,19 +5235,18 @@
         `/api/projects/${encodeURIComponent(proj.slug)}/histo/patients/${encodeURIComponent(blockId)}`
       );
       if (reqSeq !== _histoLoadSeq || state.histo.openBlockId !== blockId || state.subProject !== proj.slug) return;
-      state.histo.patientSlides = patData.slides || [];
-      if (!state.histo.patientSlides.length) {
-        toast(`No H&E or LMD slides matched for ${blockId}`);
+      const wsiSlides = (patData.slides || []).filter((s) => s.kind === "wsi");
+      state.histo.patientSlides = wsiSlides;
+      if (!wsiSlides.length) {
+        toast(`No H&E whole-slide scan matched for ${blockId}`);
         closeHistoViewer();
         return;
       }
-      const targetSlide =
-        state.histo.patientSlides.find((s) => s.slide_id === preferredSlideId) || state.histo.patientSlides[0];
-      await loadHistoSlideIntoPane(proj, blockId, targetSlide.slide_id, reqSeq);
+      await loadHistoSlideIntoPane(proj, blockId, wsiSlides[0].slide_id, reqSeq);
     } catch (err) {
       if (reqSeq !== _histoLoadSeq) return;
       state.histo.loadingSlideId = "";
-      state.histo.loadError = err.message || "Unable to load patient slides";
+      state.histo.loadError = err.message || "Unable to load patient H&E slide";
       const errPane = document.querySelector("#histo-viewer-pane");
       if (errPane) {
         errPane.innerHTML = `<div style="padding:28px;font-size:13px"><strong class="danger-text">Unable to open H&amp;E slide</strong><div class="muted" style="margin-top:6px">${esc(state.histo.loadError)}</div></div>`;
@@ -4993,12 +5260,6 @@
     state.histo.loadingSlideId = slideId;
     state.histo.loadError = "";
     state.histo.slideInfo = null;
-    state.histo.annotations = [];
-    state.histo.drawMode = false;
-    state.histo.draftPts = [];
-    state.histo.cursorPt = null;
-    state.histo.isFreehandDrag = false;
-    state.histo.selectedRoiId = "";
     state.histo.hitFeature = null;
     state.histo.activeOverlays = new Set();
     state.histo.hiddenOverlayClasses = new Set();
@@ -5007,51 +5268,33 @@
     if (loadingPane) {
       loadingPane.dataset.blockId = blockId;
       loadingPane.dataset.slideKey = "";
-      loadingPane.innerHTML = `<div style="padding:28px;color:var(--mute);font-size:13px">Opening slide for <strong>${esc(blockId)}</strong>…</div>`;
+      loadingPane.innerHTML = `<div style="padding:28px;color:var(--mute);font-size:13px">Opening H&amp;E scan for <strong>${esc(blockId)}</strong>…</div>`;
     }
 
     let info;
-    let anns = { items: [], compartments: [] };
     try {
-      const [infoRes, annRes] = await Promise.all([
-        api(`/api/projects/${encodeURIComponent(proj.slug)}/histo/slides/${encodeURIComponent(slideId)}/info`),
-        api(`/api/projects/${encodeURIComponent(proj.slug)}/histo/slides/${encodeURIComponent(slideId)}/annotations`).catch(
-          (annErr) => {
-            toast(`Annotations unavailable: ${annErr.message || "invalid GeoJSON"}`);
-            return { items: [], compartments: [], readOnlyError: true };
-          }
-        ),
-      ]);
-      info = infoRes;
-      anns = annRes || { items: [], compartments: [] };
+      info = await api(`/api/projects/${encodeURIComponent(proj.slug)}/histo/slides/${encodeURIComponent(slideId)}/info`);
     } catch (err) {
       if (reqSeq !== _histoLoadSeq) return;
       state.histo.loadingSlideId = "";
       state.histo.loadError = err.message || "Failed to load slide metadata";
       const errPane = document.querySelector("#histo-viewer-pane");
       if (errPane) {
-        errPane.innerHTML = `<div style="padding:28px;font-size:13px"><strong class="danger-text">Failed to load slide</strong><div class="muted" style="margin-top:6px">${esc(state.histo.loadError)}</div></div>`;
+        errPane.innerHTML = `<div style="padding:28px;font-size:13px"><strong class="danger-text">Failed to load H&amp;E slide</strong><div class="muted" style="margin-top:6px">${esc(state.histo.loadError)}</div></div>`;
       }
       return;
     }
 
     if (reqSeq !== _histoLoadSeq || state.histo.openBlockId !== blockId || state.subProject !== proj.slug) return;
-
-    // Commit slideId, slideInfo, and annotations atomically so edits can never target the wrong slide
     state.histo.loadingSlideId = "";
     state.histo.slideId = slideId;
     state.histo.slideInfo = info;
-    state.histo.compartments = anns.compartments?.length ? anns.compartments : info.compartments || [];
-    if (!state.histo.activeComp || !state.histo.compartments.some((c) => c.name === state.histo.activeComp)) {
-      state.histo.activeComp = state.histo.compartments[0]?.name || "EPITHELIAL";
-    }
-    state.histo.annotations = (anns.items || []).map((it) => ({ ...it, hidden: false }));
 
     const pane = document.querySelector("#histo-viewer-pane");
     const tableRoot = document.querySelector("#canvas");
     const allBlocks = state.projectRnaSummary?.patients || state.projectRnaSummary?.lcm_blocks || [];
     if (pane && tableRoot) {
-      await mountHistoViewerPane(pane, proj, allBlocks, tableRoot);
+      await mountHistoViewerPane(pane, proj, allBlocks);
     }
   }
 
@@ -5062,186 +5305,30 @@
     const histoMap = sum.histo?.patient_summary || {};
     const rows = Array.from(document.querySelectorAll("[data-blk-row]"))
       .map((tr) => tr.dataset.blkRow)
-      .filter((bid) => histoMap[bid]?.has_slides);
+      .filter((bid) => (histoMap[bid]?.wsi_count || 0) > 0);
     if (!rows.length) return;
     const curIdx = rows.indexOf(state.histo.openBlockId);
     const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + rows.length) % rows.length;
     openHistoForPatient(proj, rows[nextIdx]);
   }
 
-  function cancelHistoDraft() {
-    state.histo.draftPts = [];
-    state.histo.cursorPt = null;
-    state.histo.isFreehandDrag = false;
-    state.histo.drawMode = false;
-    if (osdViewer) osdViewer.setMouseNavEnabled(true);
-    const drawBtn = document.querySelector("#hv-btn-draw");
-    if (drawBtn) drawBtn.classList.remove("active");
-    document.querySelector("#histo-svg-layer")?.classList.remove("is-drawing");
-    redrawHistoSvgAndHud();
-  }
-
-  function toggleHistoDrawMode(forceVal = null) {
-    const next = forceVal != null ? Boolean(forceVal) : !state.histo.drawMode;
-    state.histo.drawMode = next;
-    state.histo.draftPts = [];
-    state.histo.cursorPt = null;
-    state.histo.isFreehandDrag = false;
-    if (osdViewer) osdViewer.setMouseNavEnabled(!next);
-    document.querySelector("#hv-btn-draw")?.classList.toggle("active", next);
-    document.querySelector("#histo-svg-layer")?.classList.toggle("is-drawing", next);
-    redrawHistoSvgAndHud();
-  }
-
-  let _annotSaveChain = Promise.resolve();
-
-  async function persistHistoAnnotations(projSlug, slideId, snapshotItems = null) {
-    if (!projSlug || !slideId) return;
-    const targetBlockId = state.histo.openBlockId;
-    const itemsToSave = (snapshotItems || state.histo.annotations).map(({ hidden, ...rest }) => rest);
-
-    const runSave = async () => {
-      const saved = await api(
-        `/api/projects/${encodeURIComponent(projSlug)}/histo/slides/${encodeURIComponent(slideId)}/annotations`,
-        { method: "PUT", body: { items: itemsToSave } }
-      );
-      if (state.subProject !== projSlug || state.histo.slideId !== slideId) return;
-
-      const hiddenIds = new Set(state.histo.annotations.filter((x) => x.hidden).map((x) => x.id));
-      state.histo.compartments = saved.compartments || state.histo.compartments;
-      state.histo.annotations = (saved.items || []).map((it) => ({ ...it, hidden: hiddenIds.has(it.id) }));
-
-      // Keep top-bar compartment selector synchronized with saved compartments
-      const drawSel = document.querySelector("#hv-draw-comp");
-      if (drawSel && state.histo.compartments.length) {
-        if (!state.histo.compartments.some((c) => c.name === state.histo.activeComp)) {
-          state.histo.activeComp = state.histo.compartments[0].name;
-        }
-        drawSel.innerHTML =
-          state.histo.compartments
-            .map(
-              (c) =>
-                `<option value="${esc(c.name)}" ${c.name === state.histo.activeComp ? "selected" : ""}>${esc(c.name)}</option>`
-            )
-            .join("") + `<option value="__CUSTOM__">+ Custom…</option>`;
-      }
-
-      // Update slide & patient summary ROI badge count in-place
-      const curSlide = state.histo.patientSlides.find((s) => s.slide_id === slideId);
-      if (curSlide) curSlide.annotation_count = state.histo.annotations.length;
-      const hMap = state.projectRnaSummary?.histo?.patient_summary;
-      if (hMap && hMap[targetBlockId]) {
-        hMap[targetBlockId].annotation_count = state.histo.patientSlides.reduce(
-          (a, s) => a + Number(s.annotation_count || 0),
-          0
-        );
-        const btn = document.querySelector(`[data-open-he="${CSS.escape(targetBlockId)}"]`);
-        if (btn) {
-          const hi = hMap[targetBlockId];
-          const tags = [];
-          if (hi.wsi_count > 0) tags.push("H&E");
-          if (hi.lmd_count > 0) tags.push(`${hi.wsi_count ? "+" : ""}${hi.lmd_count} LMD`);
-          if (hi.annotation_count > 0) tags.push(`${hi.annotation_count} ROI`);
-          btn.innerHTML = `<span>&#128300; ${esc(tags[0] || "Slide")}</span>${
-            tags.length > 1 ? `<span class="pat-he-sub">· ${esc(tags.slice(1).join(" · "))}</span>` : ""
-          }`;
-        }
-      }
-      const inspBtn = document.querySelector("#hv-btn-insp");
-      if (inspBtn) {
-        const layerCnt = state.histo.annotations.length + (state.histo.slideInfo?.overlays?.length || 0);
-        inspBtn.textContent = layerCnt > 0 ? `Layers (${layerCnt})` : "Layers";
-      }
-      redrawHistoSvgAndHud();
-      renderHistoInspector();
-    };
-
-    const p = _annotSaveChain.then(runSave, runSave);
-    _annotSaveChain = p.catch(() => {});
-    return p;
-  }
-
-  async function finishHistoDraftPolygon() {
-    const rawPts = state.histo.draftPts;
-    if (!rawPts || rawPts.length < 3 || !state.subProject || !state.histo.slideId) return;
-    const dedup = [];
-    for (const p of rawPts) {
-      const rp = [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10];
-      const prev = dedup[dedup.length - 1];
-      if (!prev || Math.hypot(rp[0] - prev[0], rp[1] - prev[1]) >= 0.5) {
-        dedup.push(rp);
-      }
-    }
-    if (dedup.length > 1 && Math.hypot(dedup[0][0] - dedup[dedup.length - 1][0], dedup[0][1] - dedup[dedup.length - 1][1]) < 0.5) {
-      dedup.pop();
-    }
-    if (dedup.length < 3 || calcRingAreaPx2(dedup) < 1.0) {
-      toast("Polygon needs at least 3 distinct points");
-      return;
-    }
-    const ring = [...dedup, [...dedup[0]]];
-    const compName = state.histo.activeComp || state.histo.compartments[0]?.name || "EPITHELIAL";
-    const compObj = state.histo.compartments.find((c) => c.name === compName) || {
-      name: compName,
-      color: "#3b82f6",
-    };
-    const sameCompCnt = state.histo.annotations.filter((a) => a.compartment === compName).length + 1;
-    const newId = `roi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const prevAnns = state.histo.annotations.map((a) => ({ ...a }));
-    const targetProj = state.subProject;
-    const targetSlide = state.histo.slideId;
-    state.histo.annotations.push({
-      id: newId,
-      name: `${compName} #${sameCompCnt}`,
-      compartment: compName,
-      color: compObj.color,
-      polys: [[ring]],
-      hidden: false,
-    });
-    state.histo.selectedRoiId = newId;
-    toggleHistoDrawMode(false);
-    try {
-      await persistHistoAnnotations(targetProj, targetSlide);
-      toast(`Saved ${compName} ROI`);
-    } catch (_) {
-      if (state.subProject === targetProj && state.histo.slideId === targetSlide) {
-        state.histo.annotations = prevAnns;
-        redrawHistoSvgAndHud();
-        renderHistoInspector();
-      }
-    }
-  }
-
-  function _dropExtraOsdOverlayLayers(keepItem = null) {
-    if (!osdViewer || !osdViewer.world) return;
-    const base = _getOsdBaseItem();
-    for (let i = osdViewer.world.getItemCount() - 1; i >= 1; i--) {
-      const it = osdViewer.world.getItemAt(i);
-      if (it && it !== base && it !== keepItem) {
-        try {
-          osdViewer.world.removeItem(it);
-        } catch (_) {}
-      }
-    }
-  }
-
-  function refreshOsdReferenceOverlayLayer() {
+  function refreshOsdReferenceOverlayLayer(projSlug = state.subProject, ovState = state.histo) {
     const token = ++_osdOverlayToken;
     ++_histoHitSeq;
-    if (!osdViewer || !state.histo.slideInfo || !state.subProject || !_getOsdBaseItem()) return;
-    const activeIds = Array.from(state.histo.activeOverlays).slice(0, 12);
+    const info = ovState === state.histo ? state.histo.slideInfo : state.dissection.detail?.wsi_info;
+    if (!osdViewer || !info || !projSlug || !_getOsdBaseItem()) return;
+    const activeIds = Array.from(ovState.activeOverlays).slice(0, 12);
     if (!activeIds.length) {
       osdOverlayTiledImage = null;
       _dropExtraOsdOverlayLayers(null);
       return;
     }
-    const info = state.histo.slideInfo;
     const styleB64 = urlsafeB64Json({
       o: activeIds,
-      h: Array.from(state.histo.hiddenOverlayClasses),
-      fo: state.histo.overlayOpacity,
+      h: Array.from(ovState.hiddenOverlayClasses),
+      fo: ovState.overlayOpacity,
     });
-    const projEnc = encodeURIComponent(state.subProject);
+    const projEnc = encodeURIComponent(projSlug);
     const slideEnc = encodeURIComponent(info.slide_id);
     osdViewer.addTiledImage({
       tileSource: {
@@ -5305,7 +5392,7 @@
       state.histo.hitFeature = null;
     }
     if (state.subProject !== curProj || state.histo.slideId !== curSlide) return;
-    refreshOsdReferenceOverlayLayer();
+    refreshOsdReferenceOverlayLayer(curProj, state.histo);
     redrawHistoSvgAndHud();
     renderHistoInspector();
   }
@@ -5318,7 +5405,7 @@
     if (state.histo.activeOverlays.size > 0) {
       state.histo.activeOverlays.clear();
       state.histo.hitFeature = null;
-      refreshOsdReferenceOverlayLayer();
+      refreshOsdReferenceOverlayLayer(curProj, state.histo);
       redrawHistoSvgAndHud();
       renderHistoInspector();
     } else {
@@ -5336,249 +5423,71 @@
         })
       );
       if (state.subProject !== curProj || state.histo.slideId !== curSlide) return;
-      refreshOsdReferenceOverlayLayer();
+      refreshOsdReferenceOverlayLayer(curProj, state.histo);
       redrawHistoSvgAndHud();
       renderHistoInspector();
     }
   }
 
-  function imagePtToScreen(ix, iy) {
-    const base = _getOsdBaseItem();
-    if (!base) return null;
-    const pt = base.imageToViewerElementCoordinates(new window.OpenSeadragon.Point(ix, iy));
-    return [pt.x, pt.y];
-  }
-
-  function screenEventToImagePt(ev, containerEl) {
-    const base = _getOsdBaseItem();
-    if (!base) return null;
-    const rect = containerEl.getBoundingClientRect();
-    const webPt = new window.OpenSeadragon.Point(ev.clientX - rect.left, ev.clientY - rect.top);
-    const imgPt = base.viewerElementToImageCoordinates(webPt);
-    const info = state.histo.slideInfo;
-    if (!info) return [imgPt.x, imgPt.y];
-    return [
-      Math.max(0, Math.min(info.width, imgPt.x)),
-      Math.max(0, Math.min(info.height, imgPt.y)),
-    ];
-  }
-
-  function updateHistoScalebar() {
-    const sbEl = document.querySelector("#histo-scalebar");
-    const info = state.histo.slideInfo;
-    const base = _getOsdBaseItem();
-    if (!sbEl || !osdViewer || !osdViewer.viewport || !base || !info) {
-      if (sbEl) sbEl.hidden = true;
-      return;
-    }
-    let imgZoom = 1;
-    try {
-      imgZoom = base.viewportToImageZoom(osdViewer.viewport.getZoom(true));
-    } catch (_) {
-      sbEl.hidden = true;
-      return;
-    }
-    if (!imgZoom || !isFinite(imgZoom) || imgZoom <= 0) {
-      sbEl.hidden = true;
-      return;
-    }
-    sbEl.hidden = false;
-    const zoomLabel = info.objective
-      ? ` · ${(imgZoom * Number(info.objective)).toFixed(1)}&times;`
-      : ` · ${(imgZoom * 100).toFixed(imgZoom < 0.1 ? 1 : 0)}%`;
-    if (info.mpp_x) {
-      const umPerPx = info.mpp_x / imgZoom;
-      const targetUm = umPerPx * 110;
-      const steps = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000, 20000, 50000];
-      const bestUm = steps.find((v) => v >= targetUm * 0.5) || Math.max(1, Math.round(targetUm));
-      const barPx = Math.max(1, Math.round(bestUm / umPerPx));
-      const label = bestUm >= 1000 ? `${bestUm / 1000} mm` : `${bestUm} µm`;
-      sbEl.innerHTML = `<div>${esc(label)}${zoomLabel}</div><div class="histo-scalebar-line" style="width:${barPx}px"></div>`;
+  function _renderHitFeatureSvgParts(hf) {
+    const parts = [];
+    if (!hf?.rings?.length) return parts;
+    const hk = Number(hf.kind || 0);
+    if (hk === 2) {
+      for (const ring of hf.rings) {
+        const sp = ring[0] ? imagePtToScreen(ring[0][0], ring[0][1]) : null;
+        if (sp) {
+          parts.push(`<circle cx="${sp[0].toFixed(1)}" cy="${sp[1].toFixed(1)}" r="7" fill="rgba(255,255,255,0.18)" stroke="#ffffff" stroke-width="2.4" />`);
+        }
+      }
+    } else if (hk === 1) {
+      for (const ring of hf.rings) {
+        const scr = ring.map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
+        if (scr.length >= 2) {
+          const ptsAttr = scr.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+          parts.push(`<polyline points="${ptsAttr}" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-dasharray="5,3" />`);
+        }
+      }
     } else {
-      const pxSpan = Math.max(1, Math.round(100 / imgZoom));
-      sbEl.innerHTML = `<div>${pxSpan.toLocaleString()} px${zoomLabel}</div><div class="histo-scalebar-line" style="width:100px"></div>`;
+      const dHit = _ringsToSvgPath(hf.rings);
+      if (dHit) {
+        parts.push(`<path d="${dHit}" fill-rule="evenodd" fill="rgba(255,255,255,0.12)" stroke="#ffffff" stroke-width="2.4" stroke-dasharray="5,3" />`);
+      }
     }
+    return parts;
   }
 
-  function _ringsToSvgPath(rings) {
-    const segs = [];
-    for (const ring of rings || []) {
-      const scr = (ring || []).map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
-      if (scr.length < 2) continue;
-      segs.push(
-        `M${scr[0][0].toFixed(1)},${scr[0][1].toFixed(1)}` +
-          scr
-            .slice(1)
-            .map((p) => `L${p[0].toFixed(1)},${p[1].toFixed(1)}`)
-            .join("") +
-          (scr.length >= 3 ? "Z" : "")
-      );
+  function _updateHitCardDom(hitCard, hf, onClear) {
+    if (!hitCard) return;
+    if (!hf) {
+      hitCard.hidden = true;
+      return;
     }
-    return segs.join(" ");
+    hitCard.hidden = false;
+    const mRows = (hf.measurements || [])
+      .slice(0, 10)
+      .map(([k, v]) => `<div style="display:flex;justify-content:space-between;gap:10px"><span style="opacity:0.75">${esc(k)}</span><strong>${esc(String(v))}</strong></div>`)
+      .join("");
+    hitCard.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
+        <span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${esc(hf.color)};margin-right:5px"></span><strong>${esc(hf.class)}</strong> <span style="opacity:0.7">(${esc(hf.overlay)})</span></span>
+        <button type="button" class="hv-hit-close-btn" style="border:0;background:transparent;color:#fff;cursor:pointer;font-size:14px">&times;</button>
+      </div>
+      ${mRows || `<div style="opacity:0.7">No extra measurements</div>`}
+    `;
+    hitCard.querySelector(".hv-hit-close-btn")?.addEventListener("click", onClear);
   }
 
   function redrawHistoSvgAndHud() {
     const svg = document.querySelector("#histo-svg-layer");
-    const hudDraft = document.querySelector("#histo-hud-draft");
     const hitCard = document.querySelector("#histo-hit-card");
-    updateHistoScalebar();
+    updateScalebarOnEl(document.querySelector("#histo-scalebar"), state.histo.slideInfo);
     if (!svg || !osdViewer || !osdViewer.viewport || !_getOsdBaseItem()) return;
-
-    const parts = [];
-    const info = state.histo.slideInfo;
-
-    // 1. Saved working ROIs (multi-ring compound paths with evenodd hole subtraction)
-    if (state.histo.showAnnotations) {
-      for (const roi of state.histo.annotations) {
-        if (roi.hidden) continue;
-        const isSel = roi.id === state.histo.selectedRoiId;
-        const col = roi.color || "#3b82f6";
-        for (const poly of roi.polys || []) {
-          const outer = poly[0] || [];
-          if (outer.length < 3) continue;
-          const dPath = _ringsToSvgPath(poly);
-          if (!dPath) continue;
-          parts.push(
-            `<path d="${dPath}" fill-rule="evenodd" fill="${esc(col)}" fill-opacity="${isSel ? "0.28" : "0.14"}" stroke="${esc(col)}" stroke-width="${isSel ? "2.8" : "2"}" />`
-          );
-          const scrPts = outer.map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
-          if (scrPts.length >= 3) {
-            let cx = 0;
-            let cy = 0;
-            const nPts = scrPts.length > 1 ? scrPts.length - 1 : scrPts.length;
-            for (let i = 0; i < nPts; i++) {
-              cx += scrPts[i][0];
-              cy += scrPts[i][1];
-            }
-            cx /= Math.max(1, nPts);
-            cy /= Math.max(1, nPts);
-            const areaTxt = fmtAreaUm2(roi.area_um2, roi.area_px2);
-            parts.push(
-              `<text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="11.5" font-weight="600" paint-order="stroke" stroke="rgba(0,0,0,0.78)" stroke-width="3">${esc(roi.name)} (${esc(areaTxt)})</text>`
-            );
-          }
-        }
-      }
-    }
-
-    // 2. Clicked reference GeoJSON feature highlight (area, line, or point)
-    if (state.histo.hitFeature?.rings?.length) {
-      const hk = Number(state.histo.hitFeature.kind || 0);
-      if (hk === 2) {
-        for (const ring of state.histo.hitFeature.rings) {
-          const sp = ring[0] ? imagePtToScreen(ring[0][0], ring[0][1]) : null;
-          if (sp) {
-            parts.push(`<circle cx="${sp[0].toFixed(1)}" cy="${sp[1].toFixed(1)}" r="7" fill="rgba(255,255,255,0.18)" stroke="#ffffff" stroke-width="2.4" />`);
-          }
-        }
-      } else if (hk === 1) {
-        for (const ring of state.histo.hitFeature.rings) {
-          const scr = ring.map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
-          if (scr.length >= 2) {
-            const ptsAttr = scr.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
-            parts.push(`<polyline points="${ptsAttr}" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-dasharray="5,3" />`);
-          }
-        }
-      } else {
-        const dHit = _ringsToSvgPath(state.histo.hitFeature.rings);
-        if (dHit) {
-          parts.push(`<path d="${dHit}" fill-rule="evenodd" fill="rgba(255,255,255,0.12)" stroke="#ffffff" stroke-width="2.4" stroke-dasharray="5,3" />`);
-        }
-      }
-    }
-
-    // 3. In-progress draft ROI polygon + live µm² area
-    if (state.histo.drawMode) {
-      const dPts = state.histo.draftPts;
-      const previewImgPts = state.histo.cursorPt ? [...dPts, state.histo.cursorPt] : [...dPts];
-      if (previewImgPts.length >= 1) {
-        const scr = previewImgPts.map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
-        const activeCol =
-          state.histo.compartments.find((c) => c.name === state.histo.activeComp)?.color || "#3b82f6";
-        if (scr.length >= 3) {
-          const ptsAttr = scr.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
-          parts.push(
-            `<polygon points="${ptsAttr}" fill="${esc(activeCol)}" fill-opacity="0.20" stroke="${esc(activeCol)}" stroke-width="2.2" stroke-dasharray="5,4" />`
-          );
-        } else if (scr.length === 2) {
-          parts.push(
-            `<line x1="${scr[0][0].toFixed(1)}" y1="${scr[0][1].toFixed(1)}" x2="${scr[1][0].toFixed(1)}" y2="${scr[1][1].toFixed(1)}" stroke="${esc(activeCol)}" stroke-width="2.2" stroke-dasharray="5,4" />`
-          );
-        }
-        dPts.forEach(([ix, iy], idx) => {
-          const sp = imagePtToScreen(ix, iy);
-          if (sp) {
-            parts.push(
-              `<circle cx="${sp[0].toFixed(1)}" cy="${sp[1].toFixed(1)}" r="${idx === 0 ? "5.5" : "3.8"}" fill="${idx === 0 ? "#ffffff" : esc(activeCol)}" stroke="#111" stroke-width="1.5" />`
-            );
-          }
-        });
-      }
-      if (hudDraft) {
-        hudDraft.hidden = false;
-        const px2 = calcRingAreaPx2(previewImgPts);
-        const um2 = info?.mpp_x && info?.mpp_y ? px2 * info.mpp_x * info.mpp_y : null;
-        hudDraft.textContent =
-          previewImgPts.length >= 3
-            ? `Drawing ${state.histo.activeComp}: ${fmtAreaUm2(um2, px2)} · Enter / dbl-click to save · Esc cancel`
-            : `Click vertices (or Shift+drag freehand) to trace ${state.histo.activeComp} ROI · Esc cancel`;
-      }
-    } else if (hudDraft) {
-      hudDraft.hidden = true;
-    }
-
-    svg.innerHTML = parts.join("");
-
-    if (hitCard) {
-      const hf = state.histo.hitFeature;
-      if (!hf) {
-        hitCard.hidden = true;
-      } else {
-        hitCard.hidden = false;
-        const mRows = (hf.measurements || [])
-          .slice(0, 10)
-          .map(([k, v]) => `<div style="display:flex;justify-content:space-between;gap:10px"><span style="opacity:0.75">${esc(k)}</span><strong>${esc(String(v))}</strong></div>`)
-          .join("");
-        hitCard.innerHTML = `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
-            <span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${esc(hf.color)};margin-right:5px"></span><strong>${esc(hf.class)}</strong> <span style="opacity:0.7">(${esc(hf.overlay)})</span></span>
-            <button type="button" id="hv-hit-close" style="border:0;background:transparent;color:#fff;cursor:pointer;font-size:14px">&times;</button>
-          </div>
-          ${mRows || `<div style="opacity:0.7">No extra measurements</div>`}
-        `;
-        hitCard.querySelector("#hv-hit-close")?.addEventListener("click", () => {
-          state.histo.hitFeature = null;
-          redrawHistoSvgAndHud();
-        });
-      }
-    }
-  }
-
-  function flyToRoi(roi) {
-    const base = _getOsdBaseItem();
-    if (!osdViewer || !osdViewer.viewport || !base || !roi?.polys?.length) return;
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const poly of roi.polys) {
-      for (const [x, y] of poly[0] || []) {
-        if (x < minX) minX = x;
-        if (y < minY) minY = y;
-        if (x > maxX) maxX = x;
-        if (y > maxY) maxY = y;
-      }
-    }
-    if (!isFinite(minX)) return;
-    const padX = Math.max(120, (maxX - minX) * 0.45);
-    const padY = Math.max(120, (maxY - minY) * 0.45);
-    const rect = base.imageToViewportRectangle(
-      minX - padX,
-      minY - padY,
-      maxX - minX + padX * 2,
-      maxY - minY + padY * 2
-    );
-    osdViewer.viewport.fitBounds(rect);
+    svg.innerHTML = _renderHitFeatureSvgParts(state.histo.hitFeature).join("");
+    _updateHitCardDom(hitCard, state.histo.hitFeature, () => {
+      state.histo.hitFeature = null;
+      redrawHistoSvgAndHud();
+    });
   }
 
   function renderHistoInspector() {
@@ -5588,44 +5497,9 @@
     if (!state.histo.sideOpen) return;
 
     const info = state.histo.slideInfo;
-    const rois = state.histo.annotations || [];
-    const comps = state.histo.compartments || [];
-    const visRois = state.histo.showAnnotations ? rois.filter((r) => !r.hidden) : [];
-    const totUm2 = visRois.reduce((a, r) => a + (Number(r.area_um2) || 0), 0);
-    const totPx2 = visRois.reduce((a, r) => a + (Number(r.area_px2) || 0), 0);
-
-    const roiListHtml = !rois.length
-      ? `<div class="muted" style="font-size:11.5px;padding:6px 2px">No ROIs drawn on this slide yet. Click <strong>Draw ROI (P)</strong> to outline target regions and measure µm² area.</div>`
-      : rois
-          .map((r) => {
-            const compOpts = comps
-              .map(
-                (c) =>
-                  `<option value="${esc(c.name)}" ${c.name === r.compartment ? "selected" : ""}>${esc(c.name)}</option>`
-              )
-              .join("");
-            return `<div class="histo-roi-item ${r.id === state.histo.selectedRoiId ? "is-selected" : ""}" data-roi-card="${esc(r.id)}">
-              <div style="display:flex;align-items:center;gap:5px">
-                <input type="checkbox" data-roi-vis="${esc(r.id)}" ${!r.hidden ? "checked" : ""} title="Show/hide ROI" />
-                <span style="width:9px;height:9px;border-radius:50%;background:${esc(r.color)};flex-shrink:0"></span>
-                <input type="text" class="histo-roi-name-in" data-roi-rename="${esc(r.id)}" value="${esc(r.name)}" title="Click to rename annotation" />
-                <button type="button" class="mini-btn" data-roi-fly="${esc(r.id)}" title="Zoom to ROI" style="padding:2px 5px;min-height:22px">&#8982;</button>
-                <button type="button" class="mini-btn" data-roi-del="${esc(r.id)}" title="Delete ROI" style="padding:2px 5px;min-height:22px">&times;</button>
-              </div>
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
-                <select class="text-in" data-roi-comp="${esc(r.id)}" style="min-height:23px;padding:1px 6px;font-size:11px;width:auto;max-width:138px">
-                  ${compOpts}
-                  <option value="__CUSTOM__">+ Custom…</option>
-                </select>
-                <span class="muted" style="font-variant-numeric:tabular-nums;font-size:11px">${esc(fmtAreaUm2(r.area_um2, r.area_px2))}</span>
-              </div>
-            </div>`;
-          })
-          .join("");
-
     const ovs = info?.overlays || [];
     const ovHtml = !ovs.length
-      ? `<div class="muted" style="font-size:11.5px">No reference GeoJSON overlays matched for this slide.</div>`
+      ? `<div class="muted" style="font-size:11.5px">No reference GeoJSON layers matched for this H&amp;E slide.</div>`
       : ovs
           .map((ov) => {
             const on = state.histo.activeOverlays.has(ov.id);
@@ -5658,23 +5532,7 @@
 
     insp.innerHTML = `
       <div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
-          <strong style="font-size:12.5px">Annotations (${rois.length})</strong>
-          <label style="display:flex;align-items:center;gap:4px;font-size:11px;cursor:pointer" title="Toggle all ROIs (V)">
-            <input type="checkbox" id="hv-all-rois-vis" ${state.histo.showAnnotations ? "checked" : ""} />
-            Show
-          </label>
-        </div>
-        ${
-          rois.length
-            ? `<div class="muted" style="font-size:11px;margin-bottom:6px">Visible area: <strong>${esc(fmtAreaUm2(totUm2 || null, totPx2))}</strong></div>`
-            : ""
-        }
-        <div style="display:flex;flex-direction:column;gap:6px">${roiListHtml}</div>
-      </div>
-
-      <div style="border-top:1px solid var(--line);padding-top:10px">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px">
           <strong style="font-size:12.5px">Reference Layers (${ovs.length})</strong>
           ${
             state.histo.activeOverlays.size
@@ -5688,145 +5546,24 @@
       </div>
     `;
 
-    insp.querySelector("#hv-all-rois-vis")?.addEventListener("change", (e) => {
-      state.histo.showAnnotations = e.target.checked;
-      redrawHistoSvgAndHud();
-      renderHistoInspector();
-    });
-
-    insp.querySelectorAll("[data-roi-vis]").forEach((chk) =>
-      chk.addEventListener("change", () => {
-        const hit = state.histo.annotations.find((x) => x.id === chk.dataset.roiVis);
-        if (hit) {
-          hit.hidden = !chk.checked;
-          redrawHistoSvgAndHud();
-          renderHistoInspector();
-        }
-      })
-    );
-
-    insp.querySelectorAll("[data-roi-fly]").forEach((btn) =>
-      btn.addEventListener("click", () => {
-        const hit = state.histo.annotations.find((x) => x.id === btn.dataset.roiFly);
-        if (hit) {
-          state.histo.selectedRoiId = hit.id;
-          flyToRoi(hit);
-          redrawHistoSvgAndHud();
-          renderHistoInspector();
-        }
-      })
-    );
-
-    insp.querySelectorAll("[data-roi-rename]").forEach((inp) => {
-      const commitRename = async () => {
-        const hit = state.histo.annotations.find((x) => x.id === inp.dataset.roiRename);
-        const val = inp.value.trim();
-        if (!hit || !val || hit.name === val) {
-          if (hit) inp.value = hit.name;
-          return;
-        }
-        const prevName = hit.name;
-        const targetProj = state.subProject;
-        const targetSlide = state.histo.slideId;
-        hit.name = val;
-        try {
-          await persistHistoAnnotations(targetProj, targetSlide);
-        } catch (_) {
-          hit.name = prevName;
-          if (state.subProject === targetProj && state.histo.slideId === targetSlide) {
-            redrawHistoSvgAndHud();
-            renderHistoInspector();
-          }
-        }
-      };
-      inp.addEventListener("focus", () => {
-        state.histo.selectedRoiId = inp.dataset.roiRename;
-        redrawHistoSvgAndHud();
-      });
-      inp.addEventListener("change", commitRename);
-      inp.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          inp.blur();
-        }
-      });
-    });
-
-    insp.querySelectorAll("[data-roi-comp]").forEach((sel) =>
-      sel.addEventListener("change", async () => {
-        const hit = state.histo.annotations.find((x) => x.id === sel.dataset.roiComp);
-        if (!hit) return;
-        let nextComp = sel.value;
-        if (nextComp === "__CUSTOM__") {
-          const typed = (window.prompt("Enter custom compartment / region label:", hit.compartment) || "").trim().toUpperCase();
-          if (!typed) {
-            sel.value = hit.compartment;
-            return;
-          }
-          nextComp = typed;
-        }
-        const prevComp = hit.compartment;
-        const prevCol = hit.color;
-        const targetProj = state.subProject;
-        const targetSlide = state.histo.slideId;
-        hit.compartment = nextComp;
-        const cMatch = state.histo.compartments.find((c) => c.name.toUpperCase() === nextComp.toUpperCase());
-        if (cMatch) hit.color = cMatch.color;
-        try {
-          await persistHistoAnnotations(targetProj, targetSlide);
-        } catch (_) {
-          hit.compartment = prevComp;
-          hit.color = prevCol;
-          if (state.subProject === targetProj && state.histo.slideId === targetSlide) {
-            redrawHistoSvgAndHud();
-            renderHistoInspector();
-          }
-        }
-      })
-    );
-
-    insp.querySelectorAll("[data-roi-del]").forEach((btn) =>
-      btn.addEventListener("click", async () => {
-        const prevAnns = state.histo.annotations.map((a) => ({ ...a }));
-        const prevSel = state.histo.selectedRoiId;
-        const targetProj = state.subProject;
-        const targetSlide = state.histo.slideId;
-        state.histo.annotations = state.histo.annotations.filter((x) => x.id !== btn.dataset.roiDel);
-        if (state.histo.selectedRoiId === btn.dataset.roiDel) state.histo.selectedRoiId = "";
-        try {
-          await persistHistoAnnotations(targetProj, targetSlide);
-          toast("Annotation removed");
-        } catch (_) {
-          if (state.subProject === targetProj && state.histo.slideId === targetSlide) {
-            state.histo.annotations = prevAnns;
-            state.histo.selectedRoiId = prevSel;
-            redrawHistoSvgAndHud();
-            renderHistoInspector();
-          }
-        }
-      })
-    );
-
     insp.querySelectorAll("[data-ov-toggle]").forEach((chk) =>
       chk.addEventListener("change", () => toggleSingleHistoOverlay(chk.dataset.ovToggle, chk.checked))
     );
-
     insp.querySelectorAll("[data-ov-cls]").forEach((chk) =>
       chk.addEventListener("change", () => {
         const cname = chk.dataset.ovCls;
         if (chk.checked) state.histo.hiddenOverlayClasses.delete(cname);
         else state.histo.hiddenOverlayClasses.add(cname);
-        refreshOsdReferenceOverlayLayer();
+        refreshOsdReferenceOverlayLayer(state.subProject, state.histo);
       })
     );
-
     insp.querySelector("#hv-ov-opac")?.addEventListener("change", (e) => {
       state.histo.overlayOpacity = Number(e.target.value) / 100;
-      refreshOsdReferenceOverlayLayer();
+      refreshOsdReferenceOverlayLayer(state.subProject, state.histo);
     });
   }
 
-  async function mountHistoViewerPane(paneEl, proj, allBlocks, tableRoot) {
+  async function mountHistoViewerPane(paneEl, proj, allBlocks) {
     const bid = state.histo.openBlockId;
     const pat = allBlocks.find((b) => b.block_id === bid);
     const info = state.histo.slideInfo;
@@ -5837,50 +5574,8 @@
       return;
     }
 
-    const sum = state.projectRnaSummary;
-    const lcmAreas = projectSelectableAreas(proj, sum);
-    const comps = state.histo.compartments.length
-      ? state.histo.compartments
-      : lcmAreas.map((n) => ({ name: n, color: "#3b82f6" }));
-    if (!state.histo.activeComp) state.histo.activeComp = comps[0]?.name || "EPITHELIAL";
-
-    const slides = state.histo.patientSlides || [];
-    const compSelectOpts = comps
-      .map(
-        (c) =>
-          `<option value="${esc(c.name)}" ${c.name === state.histo.activeComp ? "selected" : ""}>${esc(c.name)}</option>`
-      )
-      .join("");
-
-    const queueSteppersHtml = lcmAreas
-      .map((area) => {
-        const cnt = Number((pat.dissection_queue || {})[area] || 0);
-        const recSt = (pat.compartment_map || {})[area] || { in_analysis: 0, prepared: 0 };
-        return `<span class="histo-q-stepper ${cnt > 0 ? "has-val" : ""}" title="${esc(area)}: ${recSt.in_analysis} usable / ${recSt.prepared} recorded · Queued: ${cnt}">
-          <button type="button" data-hv-qarea="${esc(area)}" data-hv-qdelta="-1">&minus;</button>
-          <span><strong>${esc(shortAreaLabel(area))}</strong> ${cnt > 0 ? `<strong>${cnt}</strong>` : `<span class="muted">${recSt.in_analysis}/${recSt.prepared}</span>`}</span>
-          <button type="button" data-hv-qarea="${esc(area)}" data-hv-qdelta="1">+</button>
-        </span>`;
-      })
-      .join("");
-
-    const filmstripHtml =
-      slides.length > 1
-        ? `<div class="histo-filmstrip">
-            ${slides
-              .map(
-                (s) =>
-                  `<button type="button" class="histo-slide-pill ${s.slide_id === info.slide_id ? "active" : ""}" data-hv-slide="${esc(s.slide_id)}" title="${esc(s.filename)} (${s.size_mb} MB)">
-                    <span>${s.kind === "wsi" ? "&#128300;" : "&#9986;"}</span>
-                    <span>${esc(s.short_label || s.label)}</span>
-                  </button>`
-              )
-              .join("")}
-          </div>`
-        : "";
-
-    const targetSlideKey = `${proj.slug}::${info.slide_id}`;
-    const layerCnt = (state.histo.annotations?.length || 0) + (info.overlays?.length || 0);
+    const targetSlideKey = `pat::${proj.slug}::${info.slide_id}`;
+    const layerCnt = info.overlays?.length || 0;
     const needRebuildDom =
       !osdViewer ||
       _activeOsdSlideKey !== targetSlideKey ||
@@ -5897,46 +5592,22 @@
       paneEl.innerHTML = `
         <div class="histo-top-hdr">
           <div class="histo-nav-grp">
-            <button type="button" class="histo-icon-btn" id="hv-prev-pat" title="Previous patient with slide (←)">&larr;</button>
-            <button type="button" class="histo-icon-btn" id="hv-next-pat" title="Next patient with slide (→)">&rarr;</button>
+            <button type="button" class="histo-icon-btn" id="hv-prev-pat" title="Previous patient with H&amp;E (←)">&larr;</button>
+            <button type="button" class="histo-icon-btn" id="hv-next-pat" title="Next patient with H&amp;E (→)">&rarr;</button>
           </div>
           <strong style="font-size:14px">${esc(pat.block_id)}</strong>
           ${patientTypeChipHtml(pat.cohort)}
           <span class="muted" style="font-size:11.5px">${info.width.toLocaleString()}&times;${info.height.toLocaleString()}${info.mpp_x ? ` · ${Number(info.mpp_x).toFixed(3)} µm/px` : ""} · ${esc(info.engine_label)}</span>
           <div class="spacer"></div>
-          <select class="text-in" id="hv-draw-comp" title="Compartment for new ROI" style="width:auto;min-height:28px;padding:2px 8px;font-size:11.5px">
-            ${compSelectOpts}
-            <option value="__CUSTOM__">+ Custom…</option>
-          </select>
-          <button type="button" class="histo-icon-btn ${state.histo.drawMode ? "active" : ""}" id="hv-btn-draw" title="Trace polygon or Shift+drag freehand ROI (P)">&#9998; Draw ROI</button>
-          <button type="button" class="histo-icon-btn ${state.histo.sideOpen ? "active" : ""}" id="hv-btn-insp" title="Toggle Annotations &amp; Reference GeoJSON panel">${layerCnt > 0 ? `Layers (${layerCnt})` : "Layers"}</button>
+          <button type="button" class="histo-icon-btn ${state.histo.sideOpen ? "active" : ""}" id="hv-btn-insp" title="Toggle Reference GeoJSON Layers (H)">${layerCnt > 0 ? `Layers (${layerCnt})` : "Layers"}</button>
           <button type="button" class="histo-icon-btn" id="hv-btn-fs" title="Toggle Full Screen (F)">${state.histo.fullscreen ? "Exit Full" : "&#9974; Full"}</button>
           <button type="button" class="histo-icon-btn" id="hv-btn-close" title="Close viewer (Esc)">&times;</button>
         </div>
 
-        <div class="histo-pat-dock" id="histo-pat-dock">
-          <span class="muted" style="font-weight:600">Queue:</span>
-          ${queueSteppersHtml}
-          <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;margin-left:2px" title="Priority dissection">
-            <input type="checkbox" id="hv-q-prio" ${pat.dissection_priority ? "checked" : ""} />
-            <span>Priority</span>
-          </label>
-          <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;margin-left:4px" title="Mark patient dissection complete">
-            <input type="checkbox" id="hv-pat-done" ${pat.dissection_complete ? "checked" : ""} />
-            <span>Complete</span>
-          </label>
-          <input type="text" class="text-in" id="hv-pat-rem" value="${esc(pat.remark || "")}" placeholder="Patient remark…" style="flex:1;min-width:120px;min-height:26px;padding:2px 8px;font-size:11.5px" />
-        </div>
-
-        ${filmstripHtml}
-
         <div class="histo-body-split">
           <div class="histo-stage-wrap" id="histo-stage-wrap">
             <div class="histo-osd-stage" id="histo-osd-stage"></div>
-            <svg class="histo-svg-layer ${state.histo.drawMode ? "is-drawing" : ""}" id="histo-svg-layer"></svg>
-            <div class="histo-hud-tl">
-              <div class="histo-hud-pill" id="histo-hud-draft" hidden></div>
-            </div>
+            <svg class="histo-svg-layer" id="histo-svg-layer"></svg>
             <div class="histo-hit-card" id="histo-hit-card" hidden></div>
             <div class="histo-scalebar" id="histo-scalebar" hidden></div>
             <div class="histo-zoom-dock">
@@ -5949,7 +5620,6 @@
         </div>
       `;
 
-      // Bind header & patient dock controls
       paneEl.querySelector("#hv-prev-pat").addEventListener("click", () => stepHistoPatient(-1));
       paneEl.querySelector("#hv-next-pat").addEventListener("click", () => stepHistoPatient(1));
       paneEl.querySelector("#hv-btn-close").addEventListener("click", closeHistoViewer);
@@ -5957,198 +5627,15 @@
         state.histo.fullscreen = !state.histo.fullscreen;
         paneEl.classList.toggle("is-fullscreen", state.histo.fullscreen);
         paneEl.querySelector("#hv-btn-fs").innerHTML = state.histo.fullscreen ? "Exit Full" : "&#9974; Full";
-        setTimeout(() => redrawHistoSvgAndHud(), 60);
       });
       paneEl.querySelector("#hv-btn-insp").addEventListener("click", () => {
         state.histo.sideOpen = !state.histo.sideOpen;
         paneEl.querySelector("#hv-btn-insp").classList.toggle("active", state.histo.sideOpen);
         renderHistoInspector();
-        setTimeout(() => redrawHistoSvgAndHud(), 60);
-      });
-      paneEl.querySelector("#hv-btn-draw").addEventListener("click", () => toggleHistoDrawMode());
-      paneEl.querySelector("#hv-draw-comp").addEventListener("change", (e) => {
-        if (e.target.value === "__CUSTOM__") {
-          const typed = (window.prompt("Custom compartment / ROI class:", state.histo.activeComp) || "").trim().toUpperCase();
-          if (typed) {
-            if (!state.histo.compartments.some((c) => c.name.toUpperCase() === typed)) {
-              state.histo.compartments.push({ name: typed, color: "#eab308" });
-              const opt = document.createElement("option");
-              opt.value = typed;
-              opt.textContent = typed;
-              e.target.insertBefore(opt, e.target.lastElementChild);
-            }
-            state.histo.activeComp = typed;
-            e.target.value = typed;
-          } else {
-            e.target.value = state.histo.activeComp;
-          }
-        } else {
-          state.histo.activeComp = e.target.value;
-        }
-      });
-
-      paneEl.querySelectorAll("[data-hv-slide]").forEach((btn) =>
-        btn.addEventListener("click", () => {
-          if (btn.dataset.hvSlide !== info.slide_id) {
-            loadHistoSlideIntoPane(proj, bid, btn.dataset.hvSlide);
-          }
-        })
-      );
-
-      // Bind live Dissection Queue steppers, Priority, Complete & Remark (#3A)
-      const syncTableRowForPat = () => {
-        const qCell = tableRoot.querySelector(`[data-q-cell="${CSS.escape(pat.block_id)}"]`);
-        if (qCell) {
-          qCell.innerHTML = buildPatientQueueCellHtml(pat, lcmAreas);
-          bindQueueCellButtons(qCell, proj, allBlocks, tableRoot, lcmAreas);
-        }
-        const chk = tableRoot.querySelector(`[data-blk-chk="${CSS.escape(pat.block_id)}"]`);
-        if (chk) chk.checked = Boolean(pat.dissection_complete);
-        const rem = tableRoot.querySelector(`[data-blk-rem="${CSS.escape(pat.block_id)}"]`);
-        if (rem && document.activeElement !== rem) rem.value = pat.remark || "";
-        const tr = tableRoot.querySelector(`[data-blk-row="${CSS.escape(pat.block_id)}"]`);
-        if (tr) {
-          const hasQ = Object.values(pat.dissection_queue || {}).some((v) => Number(v) > 0);
-          tr.classList.toggle("is-complete", Boolean(pat.dissection_complete));
-          tr.classList.toggle("is-priority-queued", hasQ && Boolean(pat.dissection_priority));
-        }
-        const cmpCnt = allBlocks.filter((b) => b.dissection_complete).length;
-        const incCnt = allBlocks.length - cmpCnt;
-        const queCnt = allBlocks.filter((b) => Object.values(b.dissection_queue || {}).some((v) => Number(v) > 0)).length;
-        const bInc = tableRoot.querySelector("#flt-blk-inc");
-        const bCmp = tableRoot.querySelector("#flt-blk-cmp");
-        const bQue = tableRoot.querySelector("#flt-blk-que");
-        if (bInc) bInc.textContent = `Incomplete (${incCnt})`;
-        if (bCmp) bCmp.textContent = `Complete (${cmpCnt})`;
-        if (bQue) bQue.textContent = `Queued (${queCnt})`;
-      };
-
-      const bindDockSteppers = () => {
-        paneEl.querySelectorAll("[data-hv-qdelta]").forEach((btn) =>
-          btn.addEventListener("click", async () => {
-            const area = btn.dataset.hvQarea;
-            const delta = Number(btn.dataset.hvQdelta);
-            const nextQ = { ...(pat.dissection_queue || {}) };
-            const nv = Math.max(0, (Number(nextQ[area]) || 0) + delta);
-            if (nv > 0) nextQ[area] = nv;
-            else delete nextQ[area];
-            pat.dissection_queue = nextQ;
-            if (!Object.keys(nextQ).length) pat.dissection_priority = false;
-            const res = await api("/api/rnaseq/blocks", {
-              method: "PUT",
-              body: {
-                project_slug: proj.slug,
-                block_id: pat.block_id,
-                dissection_queue: nextQ,
-                dissection_priority: pat.dissection_priority,
-              },
-            });
-            if (res.collated_queue && state.briefing) state.briefing.dissection_queue = res.collated_queue;
-            renderChrome();
-            syncTableRowForPat();
-            // Refresh stepper numbers cleanly without touching OpenSeadragon
-            const dock = paneEl.querySelector("#histo-pat-dock");
-            if (dock) {
-              const prioEl = dock.querySelector("#hv-q-prio");
-              if (prioEl) prioEl.checked = Boolean(pat.dissection_priority);
-              dock.querySelectorAll(".histo-q-stepper").forEach((sp, i) => {
-                const ar = lcmAreas[i];
-                if (!ar) return;
-                const cVal = Number((pat.dissection_queue || {})[ar] || 0);
-                const recSt = (pat.compartment_map || {})[ar] || { in_analysis: 0, prepared: 0 };
-                sp.classList.toggle("has-val", cVal > 0);
-                sp.children[1].innerHTML = `<strong>${esc(shortAreaLabel(ar))}</strong> ${
-                  cVal > 0 ? `<strong>${cVal}</strong>` : `<span class="muted">${recSt.in_analysis}/${recSt.prepared}</span>`
-                }`;
-              });
-            }
-          })
-        );
-      };
-      bindDockSteppers();
-
-      paneEl.querySelector("#hv-q-prio").addEventListener("change", async (e) => {
-        pat.dissection_priority = e.target.checked;
-        const res = await api("/api/rnaseq/blocks", {
-          method: "PUT",
-          body: { project_slug: proj.slug, block_id: pat.block_id, dissection_priority: pat.dissection_priority },
-        });
-        if (res.collated_queue && state.briefing) state.briefing.dissection_queue = res.collated_queue;
-        renderChrome();
-        syncTableRowForPat();
-      });
-
-      paneEl.querySelector("#hv-pat-done").addEventListener("change", async (e) => {
-        pat.dissection_complete = e.target.checked;
-        await api("/api/rnaseq/blocks", {
-          method: "PUT",
-          body: { project_slug: proj.slug, block_id: pat.block_id, dissection_complete: pat.dissection_complete },
-        });
-        syncTableRowForPat();
-      });
-
-      const remIn = paneEl.querySelector("#hv-pat-rem");
-      remIn.addEventListener("change", async () => {
-        pat.remark = remIn.value.trim();
-        await api("/api/rnaseq/blocks", {
-          method: "PUT",
-          body: { project_slug: proj.slug, block_id: pat.block_id, remark: pat.remark },
-        });
-        syncTableRowForPat();
-      });
-
-      // Bind ROI drawing interactions on SVG overlay
-      const svgEl = paneEl.querySelector("#histo-svg-layer");
-      const stageWrap = paneEl.querySelector("#histo-stage-wrap");
-      svgEl.addEventListener("mousedown", (e) => {
-        if (!state.histo.drawMode || e.button !== 0 || e.detail >= 2) return;
-        const pt = screenEventToImagePt(e, stageWrap);
-        if (!pt) return;
-        if (e.shiftKey) {
-          state.histo.isFreehandDrag = true;
-          state.histo.draftPts = [pt];
-          e.preventDefault();
-          return;
-        }
-        // Close polygon if clicking within 12 screen px of first vertex
-        if (state.histo.draftPts.length >= 3) {
-          const sp0 = imagePtToScreen(state.histo.draftPts[0][0], state.histo.draftPts[0][1]);
-          const rect = stageWrap.getBoundingClientRect();
-          if (sp0 && Math.hypot(e.clientX - rect.left - sp0[0], e.clientY - rect.top - sp0[1]) <= 12) {
-            e.preventDefault();
-            finishHistoDraftPolygon();
-            return;
-          }
-        }
-        state.histo.draftPts.push(pt);
-        redrawHistoSvgAndHud();
-      });
-
-      svgEl.addEventListener("mousemove", (e) => {
-        if (!state.histo.drawMode) return;
-        const pt = screenEventToImagePt(e, stageWrap);
-        if (!pt) return;
-        state.histo.cursorPt = pt;
-        if (state.histo.isFreehandDrag) {
-          const last = state.histo.draftPts[state.histo.draftPts.length - 1];
-          if (!last || Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= 4) {
-            state.histo.draftPts.push(pt);
-          }
-        }
-        redrawHistoSvgAndHud();
-      });
-
-      svgEl.addEventListener("dblclick", (e) => {
-        if (!state.histo.drawMode) return;
-        e.preventDefault();
-        if (state.histo.draftPts.length >= 3) {
-          finishHistoDraftPolygon();
-        }
       });
 
       renderHistoInspector();
 
-      // Mount OpenSeadragon 4.1.1 Deep-Zoom Viewer (Peek canvas + tile settings)
       let OSD;
       try {
         OSD = await ensureOpenSeadragon();
@@ -6162,59 +5649,23 @@
       const projEnc = encodeURIComponent(proj.slug);
       const slideEnc = encodeURIComponent(info.slide_id);
 
-      osdViewer = OSD({
-        element: paneEl.querySelector("#histo-osd-stage"),
-        showNavigationControl: false,
-        showNavigator: true,
-        navigatorPosition: "BOTTOM_RIGHT",
-        navigatorSizeRatio: 0.145,
-        navigatorMaintainSizeRatio: true,
-        navigatorBackground: "#17181a",
-        navigatorBorderColor: "#ffffff52",
-        navigatorDisplayRegionColor: "#0a84ff",
-        animationTime: 0.25,
-        springStiffness: 9,
-        zoomPerScroll: 1.35,
-        blendTime: 0.06,
-        maxZoomPixelRatio: 4,
-        visibilityRatio: 0.2,
-        constrainDuringPan: false,
-        imageLoaderLimit: 8,
-        timeout: 60000,
-        smoothTileEdgesMinZoom: Infinity,
-        subPixelRoundingForTransparency: OSD.SUBPIXEL_ROUNDING_OCCURRENCES?.ALWAYS,
-        gestureSettingsMouse: { clickToZoom: false, dblClickToZoom: true },
-        tileSources: {
-          width: info.width,
-          height: info.height,
-          tileSize: info.tile_size,
-          tileOverlap: info.overlap,
-          minLevel: 0,
-          maxLevel: info.max_level,
-          getTileUrl: (level, x, y) =>
-            `/api/projects/${projEnc}/histo/slides/${slideEnc}/tiles/${level}/${x}_${y}.jpg`,
-        },
-      });
+      osdViewer = _createStandardOsd(OSD, paneEl.querySelector("#histo-osd-stage"), projEnc, slideEnc, info);
       _activeOsdSlideKey = targetSlideKey;
-      osdViewer.setMouseNavEnabled(!state.histo.drawMode);
 
       osdViewer.addHandler("canvas-key", (e) => {
         e.preventDefaultAction = true;
       });
       osdViewer.addHandler("open", () => {
-        refreshOsdReferenceOverlayLayer();
+        refreshOsdReferenceOverlayLayer(proj.slug, state.histo);
         redrawHistoSvgAndHud();
       });
-      osdViewer.addHandler("open-failed", (ev) => {
-        toast(ev?.message || "Failed to open slide tile pyramid");
-      });
+      osdViewer.addHandler("open-failed", (ev) => toast(ev?.message || "Failed to open slide tile pyramid"));
       osdViewer.addHandler("update-viewport", redrawHistoSvgAndHud);
       osdViewer.addHandler("animation", redrawHistoSvgAndHud);
       osdViewer.addHandler("animation-finish", redrawHistoSvgAndHud);
       osdViewer.addHandler("resize", redrawHistoSvgAndHud);
       osdViewer.addHandler("canvas-click", async (ev) => {
-        if (state.histo.drawMode || !ev.quick) return;
-        if (!state.histo.activeOverlays.size) return;
+        if (!ev.quick || !state.histo.activeOverlays.size) return;
         const base = _getOsdBaseItem();
         if (!base) return;
         const hitSeq = ++_histoHitSeq;
@@ -6236,15 +5687,9 @@
         } catch (_) {}
       });
 
-      paneEl.querySelector("#hv-z-in").addEventListener("click", () => {
-        if (osdViewer) osdViewer.viewport.zoomBy(1.45);
-      });
-      paneEl.querySelector("#hv-z-out").addEventListener("click", () => {
-        if (osdViewer) osdViewer.viewport.zoomBy(1 / 1.45);
-      });
-      paneEl.querySelector("#hv-z-fit").addEventListener("click", () => {
-        if (osdViewer) osdViewer.viewport.goHome();
-      });
+      paneEl.querySelector("#hv-z-in").addEventListener("click", () => osdViewer?.viewport.zoomBy(1.45));
+      paneEl.querySelector("#hv-z-out").addEventListener("click", () => osdViewer?.viewport.zoomBy(1 / 1.45));
+      paneEl.querySelector("#hv-z-fit").addEventListener("click", () => osdViewer?.viewport.goHome());
     } else {
       renderHistoInspector();
       redrawHistoSvgAndHud();
@@ -6261,27 +5706,19 @@
     }
     const cfg = histoData.config || {};
     const eng = histoData.engine || {};
-    const engBadge = eng.gpu_accelerated
-      ? `GPU (${eng.gpu_name} · nvJPEG)`
-      : "CPU Multi-thread";
+    const engBadge = eng.gpu_accelerated ? `GPU (${eng.gpu_name} · nvJPEG)` : "CPU Multi-thread";
 
-    openSheet(`Slide & Annotation Folders — ${proj.name}`, `
+    openSheet(`Slide & Layer Folders — ${proj.name}`, `
       <form id="f-histo-cfg" class="modal-body">
         <div class="input-card" style="padding:10px 12px;font-size:12.5px">
-          <div><strong>${histoData.patients_with_wsi || 0}</strong> patients matched H&amp;E whole-slide scans &middot; <strong>${histoData.patients_with_lmd || 0}</strong> patients matched <strong>${histoData.total_lmd_captures || 0}</strong> LMD captures</div>
+          <div><strong>${histoData.patients_with_wsi || 0}</strong> patients matched H&amp;E whole-slide scans</div>
           <div class="muted" style="margin-top:3px">Server Renderer: <strong>${esc(engBadge)}</strong></div>
         </div>
         <label class="field">H&amp;E Whole-Slide Folders (one server path per line; .ome.tif, .svs, .ndpi, .mrxs, .tif)
           <textarea id="hc-slides" rows="3" placeholder="/path/to/OME-TIFF">${esc((cfg.slide_dirs || []).join("\n"))}</textarea>
         </label>
-        <label class="field">Reference GeoJSON Overlay Folders (optional, one path per line)
+        <label class="field">Reference GeoJSON Layer Folders (optional, one path per line)
           <textarea id="hc-ovs" rows="2" placeholder="/path/to/consensus">${esc((cfg.overlay_dirs || []).join("\n"))}</textarea>
-        </label>
-        <label class="field">Working ROI Annotation Folder (saves Peek-compatible &lt;slide&gt;.geojson)
-          <input type="text" id="hc-ann" value="${esc(cfg.annotation_dir || "")}" placeholder="/path/to/project/annotations" />
-        </label>
-        <label class="field">LMD Dissection Capture Folders (optional, matches patient subfolders)
-          <textarea id="hc-lmd" rows="2" placeholder="/path/to/Dissection Record">${esc((cfg.lmd_dirs || []).join("\n"))}</textarea>
         </label>
         <div class="modal-btns">
           <button type="button" class="ghost-btn" id="hc-reset" style="margin-right:auto">Reset Defaults</button>
@@ -6303,11 +5740,8 @@
         const reopenBid = state.histo.openBlockId;
         closeSheet();
         toast("Reset slide folders to auto-discovered defaults");
-        if (reopenBid) {
-          openHistoForPatient(proj, reopenBid);
-        } else {
-          renderCanvas();
-        }
+        if (reopenBid) openHistoForPatient(proj, reopenBid);
+        else renderCanvas();
       });
       root.querySelector("#f-histo-cfg").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -6320,8 +5754,8 @@
             body: {
               slide_dirs: root.querySelector("#hc-slides").value,
               overlay_dirs: root.querySelector("#hc-ovs").value,
-              annotation_dir: root.querySelector("#hc-ann").value,
-              lmd_dirs: root.querySelector("#hc-lmd").value,
+              annotation_dir: cfg.annotation_dir || "",
+              lmd_dirs: cfg.lmd_dirs || [],
             },
           });
           if (state.projectRnaSummary && state.projectRnaSummary.project_slug === proj.slug) {
@@ -6330,16 +5764,1418 @@
           state.histo.overlayMeta = {};
           const reopenBid = state.histo.openBlockId;
           closeSheet();
-          toast(`Matched ${updated.patients_with_wsi} H&E patients · ${updated.total_lmd_captures} LMD captures`);
-          if (reopenBid) {
-            openHistoForPatient(proj, reopenBid);
-          } else {
-            renderCanvas();
-          }
+          toast(`Matched ${updated.patients_with_wsi} H&E patients`);
+          if (reopenBid) openHistoForPatient(proj, reopenBid);
+          else renderCanvas();
         } catch (err) {
           btn.disabled = false;
           btn.textContent = "Save & Rescan";
           toast(err.message || "Failed to update slide folders");
+        }
+      });
+    });
+  }
+
+  /* =========================================================
+     2. DISSECTION WORKSTATION TAB (#2A + #3A: WSI OVERLAID CONTOURS + MAPPED LMD IMAGES + ROI EDITOR)
+     ========================================================= */
+
+  let _dissectSaveChain = Promise.resolve();
+
+  function destroyDissectOsd(resetState = false) {
+    ++_osdOverlayToken;
+    ++_histoHitSeq;
+    if (osdViewer && state.view !== "projects") {
+      try {
+        osdViewer.destroy();
+      } catch (_) {}
+      osdViewer = null;
+      osdOverlayTiledImage = null;
+      _activeOsdSlideKey = "";
+    }
+    if (resetState) {
+      ++_dissectLoadSeq;
+      state.dissection.overview = null;
+      state.dissection.selectedBlockKey = "";
+      state.dissection.detail = null;
+      state.dissection.loadingDetailKey = "";
+      state.dissection.selectedRoiId = "";
+      state.dissection.selectedSampleId = "";
+      state.dissection.drawMode = false;
+      state.dissection.redrawTargetId = "";
+      state.dissection.traceSampleId = "";
+      state.dissection.draftPts = [];
+      state.dissection.cursorPt = null;
+      state.dissection.isFreehandDrag = false;
+      state.dissection.fullscreen = false;
+      state.dissection.activeOverlays = new Set();
+      state.dissection.hiddenOverlayClasses = new Set();
+      state.dissection.hitFeature = null;
+    }
+  }
+
+  function filteredDissectionBlocks() {
+    const ov = state.dissection.overview;
+    if (!ov || !ov.blocks) return [];
+    const pf = state.dissection.projectFilter || "__ALL__";
+    const mf = state.dissection.modeFilter || "wsi_overlaid";
+    const q = (state.query || "").trim().toLowerCase();
+
+    return ov.blocks.filter((b) => {
+      if (pf !== "__ALL__" && b.project_slug !== pf) return false;
+      if (mf === "wsi_overlaid" && !(b.has_wsi && b.has_geojson)) return false;
+      if (mf === "review" && !(b.review_count > 0)) return false;
+      if (mf === "lmd_only" && b.has_wsi) return false;
+      if (q) {
+        const hay = `${b.block_id} ${b.short_id} ${b.project_name} ${(b.compartments || []).join(" ")} ${(b.sample_ids || []).join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderDissection(canvas) {
+    if (state.cloudLite) {
+      canvas.innerHTML = `
+        <div class="page-hdr">
+          <div>
+            <h1>Dissection</h1>
+            <p>Campus / School VPN required</p>
+          </div>
+        </div>
+        <div class="input-card" style="padding:28px 24px;align-items:flex-start;gap:10px;max-width:640px">
+          <span class="chip amber">Off-VPN · Cloud Lite Mode</span>
+          <strong style="font-size:16.5px">Dissection WSI overlays &amp; mapped LMD captures stay on your campus server</strong>
+          <p style="margin:0;color:var(--mute);line-height:1.55">
+            Whole-slide H&amp;E scans, registered GeoJSON dissection contours, and Leica LMD <code>Before / After / Cap</code> images remain physically air-gapped on your campus server.
+          </p>
+        </div>
+      `;
+      return;
+    }
+
+    const ov = state.dissection.overview;
+    if (!ov) {
+      canvas.innerHTML = `<div class="page-hdr"><div><h1>Dissection</h1><p>Loading mapped dissection workspace…</p></div></div>`;
+      if (!state.dissection.loadingOverview) {
+        loadDissectionOverview().then(() => {
+          renderChrome();
+          if (state.view === "dissection") renderCanvas();
+        });
+      }
+      return;
+    }
+
+    const sum = ov.summary || {};
+    let blocks = filteredDissectionBlocks();
+    // If current modeFilter yields 0 on a project without WSI (e.g. Unknown_Primary), auto-widen to 'all'
+    if (!blocks.length && state.dissection.modeFilter === "wsi_overlaid" && !state.query) {
+      const anyForProj = ov.blocks.some((b) => state.dissection.projectFilter === "__ALL__" || b.project_slug === state.dissection.projectFilter);
+      if (anyForProj) {
+        state.dissection.modeFilter = "all";
+        blocks = filteredDissectionBlocks();
+      }
+    }
+
+    if (!state.dissection.selectedBlockKey || !blocks.some((b) => b.block_key === state.dissection.selectedBlockKey)) {
+      if (blocks.length) {
+        selectDissectionBlock(blocks[0].block_key, false);
+      } else {
+        state.dissection.selectedBlockKey = "";
+        state.dissection.detail = null;
+      }
+    }
+
+    const projPills = [
+      `<button type="button" class="seg-btn ${state.dissection.projectFilter === "__ALL__" ? "active" : ""}" data-ds-proj="__ALL__">All (${sum.total_blocks || 0})</button>`,
+      ...(ov.projects || []).map(
+        (p) =>
+          `<button type="button" class="seg-btn ${state.dissection.projectFilter === p.project_slug ? "active" : ""}" data-ds-proj="${esc(p.project_slug)}">${esc(p.project_name)} (${p.blocks})</button>`
+      ),
+    ].join("");
+
+    const modePills = [
+      ["wsi_overlaid", `WSI Overlaid (${sum.wsi_overlaid_blocks || 0})`],
+      ["all", `All Slides (${sum.total_blocks || 0})`],
+      ["review", `Needs Review (${sum.review_blocks || 0})`],
+      ["lmd_only", "LMD Captures Only"],
+    ]
+      .map(
+        ([k, lbl]) =>
+          `<button type="button" class="seg-btn ${state.dissection.modeFilter === k ? "active" : ""}" data-ds-mode="${k}">${esc(lbl)}</button>`
+      )
+      .join("");
+
+    const railItemsHtml = !blocks.length
+      ? `<div class="muted" style="padding:14px 10px;font-size:12px">No blocks match the current project/search filter.</div>`
+      : blocks
+          .map((b) => {
+            const active = b.block_key === state.dissection.selectedBlockKey;
+            return `<button type="button" class="dissect-blk-btn ${active ? "active" : ""}" data-ds-blk="${esc(b.block_key)}">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%">
+                <strong style="font-size:12.5px">${esc(b.block_id)}</strong>
+                <span style="display:inline-flex;gap:4px;align-items:center">
+                  ${b.review_count > 0 ? `<span class="dissect-tier-badge tier-review_priority" title="${b.review_count} polygon(s) flagged for review">REV ${b.review_count}</span>` : ""}
+                  ${b.has_wsi ? `<span class="chip blue" style="padding:0 5px;font-size:10px">WSI</span>` : `<span class="chip" style="padding:0 5px;font-size:10px">LMD</span>`}
+                </span>
+              </div>
+              <div class="muted" style="font-size:11px;display:flex;justify-content:space-between;width:100%">
+                <span>${state.dissection.projectFilter === "__ALL__" ? `${esc(b.project_name)} · ` : ""}${esc(b.short_id)}</span>
+                <span>${b.tube_count} tube${b.tube_count === 1 ? "" : "s"}${b.polygon_count ? ` · ${b.polygon_count} ROI` : ""}</span>
+              </div>
+            </button>`;
+          })
+          .join("");
+
+    canvas.innerHTML = `
+      <div class="toolbar-row" style="justify-content:space-between;gap:10px;margin-bottom:-10px">
+        <div class="seg-group" style="flex-wrap:wrap">${projPills}</div>
+        <div class="seg-group">${modePills}</div>
+      </div>
+
+      <div class="dissect-kpi-strip muted" style="font-size:12px;margin-bottom:-10px">
+        <span><strong>${(sum.wsi_overlaid_blocks || 0).toLocaleString()}</strong> WSI slides overlaid</span>
+        <span>&middot;</span>
+        <span><strong>${(sum.total_polygons || 0).toLocaleString()}</strong> registered dissection contours</span>
+        <span>&middot;</span>
+        <span><strong>${(sum.total_tubes || 0).toLocaleString()}</strong> dissected tubes (<strong>${(sum.total_mapped_images || 0).toLocaleString()}</strong> LMD images)</span>
+        ${
+          sum.review_polygons
+            ? `<span>&middot;</span><span style="color:var(--amber)"><strong>${sum.review_polygons}</strong> contours flagged <code>[REVIEW]</code></span>`
+            : ""
+        }
+      </div>
+
+      <div class="dissect-workstation ${state.dissection.fullscreen ? "is-fullscreen" : ""}" id="dissect-workstation">
+        <div class="dissect-rail">
+          <div class="dissect-rail-hdr">
+            <span>Slides / Blocks</span>
+            <span>${blocks.length}</span>
+          </div>
+          <div class="dissect-rail-list" id="dissect-rail-list">${railItemsHtml}</div>
+        </div>
+
+        <div class="dissect-center-pane" id="dissect-center-pane"></div>
+
+        <div class="dissect-right-pane" id="dissect-right-pane"></div>
+      </div>
+    `;
+
+    canvas.querySelectorAll("[data-ds-proj]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        state.dissection.projectFilter = btn.dataset.dsProj;
+        renderCanvas();
+      })
+    );
+    canvas.querySelectorAll("[data-ds-mode]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        state.dissection.modeFilter = btn.dataset.dsMode;
+        renderCanvas();
+      })
+    );
+    canvas.querySelectorAll("[data-ds-blk]").forEach((btn) =>
+      btn.addEventListener("click", () => selectDissectionBlock(btn.dataset.dsBlk, true))
+    );
+
+    if (state.dissection.detail && state.dissection.detail.block.block_key === state.dissection.selectedBlockKey) {
+      mountDissectCenterAndRight();
+    } else if (state.dissection.selectedBlockKey) {
+      const cp = document.querySelector("#dissect-center-pane");
+      if (cp) cp.innerHTML = `<div style="padding:28px;color:var(--mute);font-size:13px">Loading mapped dissection view…</div>`;
+    } else {
+      const cp = document.querySelector("#dissect-center-pane");
+      if (cp) cp.innerHTML = `<div style="padding:28px;color:var(--mute);font-size:13px">Select a block on the left to inspect overlaid dissections.</div>`;
+    }
+  }
+
+  async function selectDissectionBlock(blockKey, updateRail = true) {
+    const reqSeq = ++_dissectLoadSeq;
+    destroyDissectOsd(false);
+    state.dissection.selectedBlockKey = blockKey;
+    state.dissection.loadingDetailKey = blockKey;
+    state.dissection.detail = null;
+    state.dissection.selectedRoiId = "";
+    state.dissection.selectedSampleId = "";
+    state.dissection.captureIdx = 0;
+    state.dissection.drawMode = false;
+    state.dissection.redrawTargetId = "";
+    state.dissection.traceSampleId = "";
+    state.dissection.draftPts = [];
+    state.dissection.cursorPt = null;
+    state.dissection.isFreehandDrag = false;
+    state.dissection.activeOverlays = new Set();
+    state.dissection.hiddenOverlayClasses = new Set();
+    state.dissection.hitFeature = null;
+
+    if (updateRail) {
+      document.querySelectorAll("[data-ds-blk]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.dsBlk === blockKey);
+      });
+      const cp = document.querySelector("#dissect-center-pane");
+      if (cp) cp.innerHTML = `<div style="padding:28px;color:var(--mute);font-size:13px">Loading slide &amp; mapped LMD captures…</div>`;
+      const rp = document.querySelector("#dissect-right-pane");
+      if (rp) rp.innerHTML = "";
+    }
+
+    try {
+      const encKey = blockKey.split("/").map(encodeURIComponent).join("/");
+      const det = await api(`/api/dissection/blocks/${encKey}`);
+      if (reqSeq !== _dissectLoadSeq || state.dissection.selectedBlockKey !== blockKey) return;
+      det.annotations = (det.annotations || []).map((a) => ({ ...a, hidden: false }));
+      state.dissection.detail = det;
+      state.dissection.loadingDetailKey = "";
+      const comps = det.compartments || [];
+      if (!state.dissection.activeComp || !comps.some((c) => c.name === state.dissection.activeComp)) {
+        state.dissection.activeComp = comps[0]?.name || "EPITHELIAL";
+      }
+      if (det.annotations.length) {
+        const revFirst = det.annotations.find((a) => a.confidence_tier === "REVIEW_PRIORITY") || det.annotations[0];
+        state.dissection.selectedRoiId = revFirst.id;
+        state.dissection.selectedSampleId = revFirst.sample_id || det.tubes?.[0]?.sample_id || "";
+      } else if (det.tubes?.length) {
+        state.dissection.selectedSampleId = det.tubes[0].sample_id;
+      }
+      // Pick best default media tab for selected tube
+      _pickDefaultMediaTabForSample(state.dissection.selectedSampleId);
+      if (state.view === "dissection") {
+        await mountDissectCenterAndRight();
+      }
+    } catch (err) {
+      if (reqSeq !== _dissectLoadSeq) return;
+      state.dissection.loadingDetailKey = "";
+      const cp = document.querySelector("#dissect-center-pane");
+      if (cp) {
+        cp.innerHTML = `<div style="padding:28px;font-size:13px"><strong class="danger-text">Unable to load dissection block</strong><div class="muted" style="margin-top:6px">${esc(err.message || "Error")}</div></div>`;
+      }
+    }
+  }
+
+  function _pickDefaultMediaTabForSample(sampleId) {
+    const det = state.dissection.detail;
+    if (!det) return;
+    const tube = (det.tubes || []).find((t) => t.sample_id === sampleId) || det.tubes?.[0];
+    state.dissection.captureIdx = 0;
+    if (tube?.qc_detail_url) {
+      state.dissection.mediaTab = "qc";
+    } else if (tube?.captures?.some((c) => c.role === "before")) {
+      state.dissection.mediaTab = "before";
+    } else if (tube?.captures?.some((c) => c.role === "after")) {
+      state.dissection.mediaTab = "after";
+    } else if (tube?.captures?.some((c) => c.role === "cap")) {
+      state.dissection.mediaTab = "cap";
+    } else if (det.qc_overview_url) {
+      state.dissection.mediaTab = "overview";
+    } else {
+      state.dissection.mediaTab = "qc";
+    }
+  }
+
+  function stepDissectBlock(delta) {
+    const blocks = filteredDissectionBlocks();
+    if (!blocks.length) return;
+    const idx = blocks.findIndex((b) => b.block_key === state.dissection.selectedBlockKey);
+    const next = idx < 0 ? 0 : (idx + delta + blocks.length) % blocks.length;
+    selectDissectionBlock(blocks[next].block_key, true);
+    document.querySelector(`[data-ds-blk="${CSS.escape(blocks[next].block_key)}"]`)?.scrollIntoView({ block: "nearest" });
+  }
+
+  function cancelDissectDraft() {
+    state.dissection.draftPts = [];
+    state.dissection.cursorPt = null;
+    state.dissection.isFreehandDrag = false;
+    state.dissection.drawMode = false;
+    state.dissection.redrawTargetId = "";
+    state.dissection.traceSampleId = "";
+    if (osdViewer) osdViewer.setMouseNavEnabled(true);
+    document.querySelector("#dv-btn-draw")?.classList.remove("active");
+    document.querySelector("#dv-btn-redraw")?.classList.remove("active");
+    document.querySelector("#dissect-svg-layer")?.classList.remove("is-drawing");
+    redrawDissectSvgAndHud();
+  }
+
+  function toggleDissectDrawMode(forceVal = null, opts = {}) {
+    const next = forceVal != null ? Boolean(forceVal) : !state.dissection.drawMode;
+    state.dissection.drawMode = next;
+    state.dissection.redrawTargetId = next ? (opts.redrawId || "") : "";
+    state.dissection.traceSampleId = next ? (opts.traceSampleId || "") : "";
+    if (opts.compartment) {
+      state.dissection.activeComp = opts.compartment;
+      const cSel = document.querySelector("#dv-draw-comp");
+      if (cSel) cSel.value = opts.compartment;
+    }
+    state.dissection.draftPts = [];
+    state.dissection.cursorPt = null;
+    state.dissection.isFreehandDrag = false;
+    if (osdViewer) osdViewer.setMouseNavEnabled(!next);
+    document.querySelector("#dv-btn-draw")?.classList.toggle("active", next && !state.dissection.redrawTargetId);
+    document.querySelector("#dv-btn-redraw")?.classList.toggle("active", next && Boolean(state.dissection.redrawTargetId));
+    document.querySelector("#dissect-svg-layer")?.classList.toggle("is-drawing", next);
+    redrawDissectSvgAndHud();
+  }
+
+  async function persistDissectAnnotations(blockKey, action = "") {
+    const det = state.dissection.detail;
+    if (!det || det.block.block_key !== blockKey) return;
+    const payload = action
+      ? { action }
+      : { items: (det.annotations || []).map(({ hidden, ...rest }) => rest) };
+    const encKey = blockKey.split("/").map(encodeURIComponent).join("/");
+
+    const runSave = async () => {
+      const saved = await api(`/api/dissection/blocks/${encKey}/annotations`, {
+        method: "PUT",
+        body: payload,
+      });
+      if (state.dissection.selectedBlockKey !== blockKey || !state.dissection.detail) return;
+      const hiddenIds = new Set((state.dissection.detail.annotations || []).filter((a) => a.hidden).map((a) => a.id));
+      saved.annotations = (saved.annotations || []).map((a) => ({ ...a, hidden: hiddenIds.has(a.id) }));
+      state.dissection.detail = saved;
+
+      // Sync rail counters cleanly without reloading full overview
+      const ov = state.dissection.overview;
+      if (ov && ov.blocks) {
+        const idxB = ov.blocks.findIndex((b) => b.block_key === blockKey);
+        if (idxB >= 0 && saved.block) {
+          ov.blocks[idxB] = { ...ov.blocks[idxB], ...saved.block };
+          ov.summary.total_polygons = ov.blocks.reduce((a, b) => a + (b.polygon_count || 0), 0);
+          ov.summary.review_polygons = ov.blocks.reduce((a, b) => a + (b.review_count || 0), 0);
+          ov.summary.review_blocks = ov.blocks.filter((b) => (b.review_count || 0) > 0).length;
+          ov.summary.wsi_overlaid_blocks = ov.blocks.filter((b) => b.has_wsi && b.polygon_count > 0).length;
+          const railBtn = document.querySelector(`[data-ds-blk="${CSS.escape(blockKey)}"]`);
+          if (railBtn) {
+            const b = ov.blocks[idxB];
+            railBtn.innerHTML = `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%">
+                <strong style="font-size:12.5px">${esc(b.block_id)}</strong>
+                <span style="display:inline-flex;gap:4px;align-items:center">
+                  ${b.review_count > 0 ? `<span class="dissect-tier-badge tier-review_priority">REV ${b.review_count}</span>` : ""}
+                  ${b.has_wsi ? `<span class="chip blue" style="padding:0 5px;font-size:10px">WSI</span>` : `<span class="chip" style="padding:0 5px;font-size:10px">LMD</span>`}
+                </span>
+              </div>
+              <div class="muted" style="font-size:11px;display:flex;justify-content:space-between;width:100%">
+                <span>${state.dissection.projectFilter === "__ALL__" ? `${esc(b.project_name)} · ` : ""}${esc(b.short_id)}</span>
+                <span>${b.tube_count} tube${b.tube_count === 1 ? "" : "s"}${b.polygon_count ? ` · ${b.polygon_count} ROI` : ""}</span>
+              </div>
+            `;
+          }
+          renderChrome();
+        }
+      }
+      redrawDissectSvgAndHud();
+      renderDissectRightPane();
+    };
+
+    const p = _dissectSaveChain.then(runSave, runSave);
+    _dissectSaveChain = p.catch(() => {});
+    return p;
+  }
+
+  async function finishDissectDraftPolygon() {
+    const det = state.dissection.detail;
+    const rawPts = state.dissection.draftPts;
+    if (!det || !rawPts || rawPts.length < 3) return;
+
+    const dedup = [];
+    for (const p of rawPts) {
+      const rp = [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10];
+      const prev = dedup[dedup.length - 1];
+      if (!prev || Math.hypot(rp[0] - prev[0], rp[1] - prev[1]) >= 0.5) dedup.push(rp);
+    }
+    if (dedup.length > 1 && Math.hypot(dedup[0][0] - dedup[dedup.length - 1][0], dedup[0][1] - dedup[dedup.length - 1][1]) < 0.5) {
+      dedup.pop();
+    }
+    if (dedup.length < 3 || calcRingAreaPx2(dedup) < 1.0) {
+      toast("Polygon needs at least 3 distinct points");
+      return;
+    }
+    const ring = [...dedup, [...dedup[0]]];
+    const targetBlk = det.block.block_key;
+    const prevAnns = det.annotations.map((a) => ({ ...a }));
+    const redrawId = state.dissection.redrawTargetId;
+    const traceSid = state.dissection.traceSampleId;
+
+    if (redrawId) {
+      const hit = det.annotations.find((a) => a.id === redrawId);
+      if (hit) {
+        hit.polys = [[ring]];
+        hit.confidence_tier = "VERIFIED";
+        hit.name = hit.name.replace(/\s*\[REVIEW\]\s*/gi, " ").trim();
+        state.dissection.selectedRoiId = hit.id;
+      }
+    } else {
+      const compName = state.dissection.activeComp || det.compartments?.[0]?.name || "EPITHELIAL";
+      const compObj = (det.compartments || []).find((c) => c.name === compName) || { name: compName, color: "#3b82f6" };
+      const sameCnt = det.annotations.filter((a) => a.compartment === compName).length + 1;
+      const newId = traceSid ? `${traceSid}__manual_${Date.now().toString(36)}` : `roi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      det.annotations.push({
+        id: newId,
+        name: traceSid || `${compName} #${sameCnt}`,
+        compartment: compName,
+        color: compObj.color,
+        polys: [[ring]],
+        sample_id: traceSid || "",
+        confidence_tier: traceSid ? "VERIFIED" : "MANUAL",
+        hidden: false,
+      });
+      state.dissection.selectedRoiId = newId;
+      if (traceSid) state.dissection.selectedSampleId = traceSid;
+    }
+
+    toggleDissectDrawMode(false);
+    try {
+      await persistDissectAnnotations(targetBlk);
+      toast(redrawId ? "Updated & verified dissection contour" : "Saved dissection ROI");
+    } catch (_) {
+      if (state.dissection.detail && state.dissection.selectedBlockKey === targetBlk) {
+        state.dissection.detail.annotations = prevAnns;
+        redrawDissectSvgAndHud();
+        renderDissectRightPane();
+      }
+    }
+  }
+
+  async function toggleSingleDissectOverlay(overlayId, enable) {
+    const det = state.dissection.detail;
+    if (!det?.wsi_info) return;
+    const curBlk = det.block.block_key;
+    if (enable) {
+      state.dissection.activeOverlays.add(overlayId);
+      if (!state.dissection.overlayMeta[overlayId]) {
+        try {
+          state.dissection.overlayMeta[overlayId] = await api(
+            `/api/projects/__DISSECT__/histo/overlays/${encodeURIComponent(overlayId)}`
+          );
+        } catch (err) {
+          state.dissection.activeOverlays.delete(overlayId);
+          toast(err.message || "Failed to load reference layer");
+        }
+      }
+    } else {
+      state.dissection.activeOverlays.delete(overlayId);
+      state.dissection.hitFeature = null;
+    }
+    if (state.dissection.selectedBlockKey !== curBlk) return;
+    refreshOsdReferenceOverlayLayer("__DISSECT__", state.dissection);
+    redrawDissectSvgAndHud();
+    renderDissectLayersInspector();
+  }
+
+  async function toggleAllDissectOverlays() {
+    const ovs = (state.dissection.detail?.wsi_info?.overlays || []).slice(0, 12);
+    if (!ovs.length) return;
+    if (state.dissection.activeOverlays.size > 0) {
+      state.dissection.activeOverlays.clear();
+      state.dissection.hitFeature = null;
+      refreshOsdReferenceOverlayLayer("__DISSECT__", state.dissection);
+      redrawDissectSvgAndHud();
+      renderDissectLayersInspector();
+    } else {
+      for (const ov of ovs) state.dissection.activeOverlays.add(ov.id);
+      await Promise.all(
+        ovs.map(async (ov) => {
+          if (state.dissection.overlayMeta[ov.id]) return;
+          try {
+            state.dissection.overlayMeta[ov.id] = await api(
+              `/api/projects/__DISSECT__/histo/overlays/${encodeURIComponent(ov.id)}`
+            );
+          } catch (_) {
+            state.dissection.activeOverlays.delete(ov.id);
+          }
+        })
+      );
+      refreshOsdReferenceOverlayLayer("__DISSECT__", state.dissection);
+      redrawDissectSvgAndHud();
+      renderDissectLayersInspector();
+    }
+  }
+
+  function redrawDissectSvgAndHud() {
+    const det = state.dissection.detail;
+    const info = det?.wsi_info;
+    const svg = document.querySelector("#dissect-svg-layer");
+    const hudDraft = document.querySelector("#dissect-hud-draft");
+    const hitCard = document.querySelector("#dissect-hit-card");
+    updateScalebarOnEl(document.querySelector("#dissect-scalebar"), info);
+    if (!svg || !osdViewer || !osdViewer.viewport || !_getOsdBaseItem()) return;
+
+    const parts = [];
+    if (state.dissection.showAnnotations && det?.annotations) {
+      for (const roi of det.annotations) {
+        if (roi.hidden) continue;
+        const isSel = roi.id === state.dissection.selectedRoiId;
+        const isRev = roi.confidence_tier === "REVIEW_PRIORITY";
+        const col = roi.color || "#3b82f6";
+        for (const poly of roi.polys || []) {
+          const outer = poly[0] || [];
+          if (outer.length < 3) continue;
+          const dPath = _ringsToSvgPath(poly);
+          if (!dPath) continue;
+          parts.push(
+            `<path d="${dPath}" fill-rule="evenodd" fill="${esc(col)}" fill-opacity="${isSel ? "0.30" : "0.14"}" stroke="${isRev && !isSel ? "#f59e0b" : esc(col)}" stroke-width="${isSel ? "3.1" : "2.1"}" ${isRev ? 'stroke-dasharray="7,4"' : ""} />`
+          );
+          const scrPts = outer.map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
+          if (scrPts.length >= 3) {
+            let cx = 0, cy = 0;
+            const nPts = scrPts.length > 1 ? scrPts.length - 1 : scrPts.length;
+            for (let i = 0; i < nPts; i++) {
+              cx += scrPts[i][0];
+              cy += scrPts[i][1];
+            }
+            cx /= Math.max(1, nPts);
+            cy /= Math.max(1, nPts);
+            parts.push(
+              `<text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="11" font-weight="600" paint-order="stroke" stroke="rgba(0,0,0,0.82)" stroke-width="3">${esc(roi.name)}</text>`
+            );
+          }
+        }
+      }
+    }
+
+    parts.push(..._renderHitFeatureSvgParts(state.dissection.hitFeature));
+
+    if (state.dissection.drawMode) {
+      const dPts = state.dissection.draftPts;
+      const previewImgPts = state.dissection.cursorPt ? [...dPts, state.dissection.cursorPt] : [...dPts];
+      const activeCol =
+        (det?.compartments || []).find((c) => c.name === state.dissection.activeComp)?.color || "#3b82f6";
+      if (previewImgPts.length >= 1) {
+        const scr = previewImgPts.map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
+        if (scr.length >= 3) {
+          const ptsAttr = scr.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+          parts.push(
+            `<polygon points="${ptsAttr}" fill="${esc(activeCol)}" fill-opacity="0.22" stroke="${esc(activeCol)}" stroke-width="2.3" stroke-dasharray="5,4" />`
+          );
+        } else if (scr.length === 2) {
+          parts.push(
+            `<line x1="${scr[0][0].toFixed(1)}" y1="${scr[0][1].toFixed(1)}" x2="${scr[1][0].toFixed(1)}" y2="${scr[1][1].toFixed(1)}" stroke="${esc(activeCol)}" stroke-width="2.3" stroke-dasharray="5,4" />`
+          );
+        }
+        dPts.forEach(([ix, iy], idx) => {
+          const sp = imagePtToScreen(ix, iy);
+          if (sp) {
+            parts.push(
+              `<circle cx="${sp[0].toFixed(1)}" cy="${sp[1].toFixed(1)}" r="${idx === 0 ? "5.5" : "3.8"}" fill="${idx === 0 ? "#ffffff" : esc(activeCol)}" stroke="#111" stroke-width="1.5" />`
+            );
+          }
+        });
+      }
+      if (hudDraft) {
+        hudDraft.hidden = false;
+        const px2 = calcRingAreaPx2(previewImgPts);
+        const um2 = info?.mpp_x && info?.mpp_y ? px2 * info.mpp_x * info.mpp_y : null;
+        const targetLabel = state.dissection.redrawTargetId
+          ? `Redrawing selected contour`
+          : state.dissection.traceSampleId
+          ? `Tracing ${state.dissection.traceSampleId}`
+          : `Drawing ${state.dissection.activeComp}`;
+        hudDraft.textContent =
+          previewImgPts.length >= 3
+            ? `${targetLabel}: ${fmtAreaUm2(um2, px2)} · Enter / dbl-click to save · Esc cancel`
+            : `${targetLabel} · Click vertices (or Shift+drag freehand) · Esc cancel`;
+      }
+    } else if (hudDraft) {
+      hudDraft.hidden = true;
+    }
+
+    svg.innerHTML = parts.join("");
+    _updateHitCardDom(hitCard, state.dissection.hitFeature, () => {
+      state.dissection.hitFeature = null;
+      redrawDissectSvgAndHud();
+    });
+  }
+
+  function renderDissectLayersInspector() {
+    const insp = document.querySelector("#dissect-layers-drawer");
+    if (!insp) return;
+    insp.hidden = !state.dissection.layersOpen;
+    if (!state.dissection.layersOpen) return;
+
+    const ovs = state.dissection.detail?.wsi_info?.overlays || [];
+    const ovHtml = !ovs.length
+      ? `<div class="muted" style="font-size:11.5px">No consensus/histoplus layers on this slide.</div>`
+      : ovs
+          .map((ov) => {
+            const on = state.dissection.activeOverlays.has(ov.id);
+            const meta = state.dissection.overlayMeta[ov.id];
+            const clsHtml =
+              on && meta?.classes?.length
+                ? `<div style="margin-top:5px;padding-left:14px;display:flex;flex-direction:column;gap:3px">
+                    ${meta.classes
+                      .map(
+                        (c) => `<label style="display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer">
+                          <input type="checkbox" data-dov-cls="${esc(c.raw_name)}" ${!state.dissection.hiddenOverlayClasses.has(c.raw_name) ? "checked" : ""} />
+                          <span style="width:8px;height:8px;border-radius:50%;background:${esc(c.color)};flex-shrink:0"></span>
+                          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.name)}</span>
+                          <span class="muted">${c.count.toLocaleString()}</span>
+                        </label>`
+                      )
+                      .join("")}
+                  </div>`
+                : "";
+            return `<div style="padding:6px 8px;border-radius:8px;border:1px solid var(--line);background:var(--sidebar)">
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:560">
+                <input type="checkbox" data-dov-toggle="${esc(ov.id)}" ${on ? "checked" : ""} />
+                <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ov.label)}</span>
+                <span class="muted" style="font-size:10.5px">${ov.size_kb.toLocaleString()} KB</span>
+              </label>
+              ${clsHtml}
+            </div>`;
+          })
+          .join("");
+
+    insp.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+        <strong style="font-size:12px">Reference Layers (${ovs.length})</strong>
+        ${
+          state.dissection.activeOverlays.size
+            ? `<label style="display:flex;align-items:center;gap:4px;font-size:10.5px">
+                Fill <input type="range" id="dv-ov-opac" min="0" max="75" step="5" value="${Math.round(state.dissection.overlayOpacity * 100)}" style="width:56px" />
+              </label>`
+            : ""
+        }
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px">${ovHtml}</div>
+    `;
+
+    insp.querySelectorAll("[data-dov-toggle]").forEach((chk) =>
+      chk.addEventListener("change", () => toggleSingleDissectOverlay(chk.dataset.dovToggle, chk.checked))
+    );
+    insp.querySelectorAll("[data-dov-cls]").forEach((chk) =>
+      chk.addEventListener("change", () => {
+        const cname = chk.dataset.dovCls;
+        if (chk.checked) state.dissection.hiddenOverlayClasses.delete(cname);
+        else state.dissection.hiddenOverlayClasses.add(cname);
+        refreshOsdReferenceOverlayLayer("__DISSECT__", state.dissection);
+      })
+    );
+    insp.querySelector("#dv-ov-opac")?.addEventListener("change", (e) => {
+      state.dissection.overlayOpacity = Number(e.target.value) / 100;
+      refreshOsdReferenceOverlayLayer("__DISSECT__", state.dissection);
+    });
+  }
+
+  async function mountDissectCenterAndRight() {
+    const det = state.dissection.detail;
+    const centerEl = document.querySelector("#dissect-center-pane");
+    if (!det || !centerEl) return;
+
+    renderDissectRightPane();
+
+    const blk = det.block;
+    const info = det.wsi_info;
+    const comps = det.compartments || [{ name: "EPITHELIAL", color: "#3b82f6" }];
+    if (!state.dissection.activeComp) state.dissection.activeComp = comps[0].name;
+
+    // Non-WSI fallback: display high-resolution selected LMD capture in center stage
+    if (!info) {
+      destroyDissectOsd(false);
+      const selTube = (det.tubes || []).find((t) => t.sample_id === state.dissection.selectedSampleId) || det.tubes?.[0];
+      const cap = selTube?.captures?.[state.dissection.captureIdx] || selTube?.captures?.[0];
+      centerEl.innerHTML = `
+        <div class="histo-top-hdr">
+          <div class="histo-nav-grp">
+            <button type="button" class="histo-icon-btn" id="dv-prev-blk" title="Previous block (←)">&larr;</button>
+            <button type="button" class="histo-icon-btn" id="dv-next-blk" title="Next block (→)">&rarr;</button>
+          </div>
+          <strong style="font-size:14px">${esc(blk.block_id)}</strong>
+          <span class="chip">${esc(blk.project_name)}</span>
+          <span class="muted" style="font-size:11.5px">LMD Microscope Captures (No H&amp;E WSI scan indexed for this block)</span>
+          <div class="spacer"></div>
+          <button type="button" class="histo-icon-btn" id="dv-btn-fs">${state.dissection.fullscreen ? "Exit Full" : "&#9974; Full"}</button>
+        </div>
+        <div style="flex:1;background:#141417;display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:auto;padding:14px;gap:10px">
+          ${
+            cap
+              ? `<img src="${esc(cap.full_url)}" alt="${esc(cap.label)}" style="max-width:100%;max-height:100%;object-fit:contain;border-radius:8px" />`
+              : `<div style="color:#aaa;font-size:13px">No exported LMD TIFF image found on disk for ${esc(selTube?.sample_id || blk.block_id)}.</div>`
+          }
+        </div>
+      `;
+      centerEl.querySelector("#dv-prev-blk")?.addEventListener("click", () => stepDissectBlock(-1));
+      centerEl.querySelector("#dv-next-blk")?.addEventListener("click", () => stepDissectBlock(1));
+      centerEl.querySelector("#dv-btn-fs")?.addEventListener("click", () => {
+        state.dissection.fullscreen = !state.dissection.fullscreen;
+        document.querySelector("#dissect-workstation")?.classList.toggle("is-fullscreen", state.dissection.fullscreen);
+        centerEl.querySelector("#dv-btn-fs").innerHTML = state.dissection.fullscreen ? "Exit Full" : "&#9974; Full";
+      });
+      return;
+    }
+
+    const targetSlideKey = `dissect::${blk.block_key}::${info.slide_id}`;
+    const needRebuildDom =
+      !osdViewer ||
+      _activeOsdSlideKey !== targetSlideKey ||
+      !centerEl.querySelector("#dissect-osd-stage .openseadragon-container") ||
+      centerEl.dataset.slideKey !== targetSlideKey;
+
+    if (!needRebuildDom) {
+      const redrawBtn = centerEl.querySelector("#dv-btn-redraw");
+      if (redrawBtn) redrawBtn.disabled = !state.dissection.selectedRoiId;
+      renderDissectLayersInspector();
+      redrawDissectSvgAndHud();
+      return;
+    }
+
+    destroyDissectOsd(false);
+    centerEl.dataset.slideKey = targetSlideKey;
+    const compOpts = comps
+      .map((c) => `<option value="${esc(c.name)}" ${c.name === state.dissection.activeComp ? "selected" : ""}>${esc(c.name)}</option>`)
+      .join("");
+    const ovCnt = info.overlays?.length || 0;
+
+    centerEl.innerHTML = `
+      <div class="histo-top-hdr">
+        <div class="histo-nav-grp">
+          <button type="button" class="histo-icon-btn" id="dv-prev-blk" title="Previous slide (←)">&larr;</button>
+          <button type="button" class="histo-icon-btn" id="dv-next-blk" title="Next slide (→)">&rarr;</button>
+        </div>
+        <strong style="font-size:14px">${esc(blk.block_id)}</strong>
+        <span class="chip blue">${esc(blk.short_id)}</span>
+        <span class="muted" style="font-size:11.5px">${info.width.toLocaleString()}&times;${info.height.toLocaleString()}${info.mpp_x ? ` · ${Number(info.mpp_x).toFixed(3)} µm/px` : ""}</span>
+        <div class="spacer"></div>
+        <select class="text-in" id="dv-draw-comp" title="Compartment for new ROI" style="width:auto;min-height:28px;padding:2px 8px;font-size:11.5px">
+          ${compOpts}
+          <option value="__CUSTOM__">+ Custom…</option>
+        </select>
+        <button type="button" class="histo-icon-btn ${state.dissection.drawMode && !state.dissection.redrawTargetId ? "active" : ""}" id="dv-btn-draw" title="Draw new dissected ROI polygon or Shift+drag freehand (P)">&#9998; Draw ROI</button>
+        <button type="button" class="histo-icon-btn ${state.dissection.redrawTargetId ? "active" : ""}" id="dv-btn-redraw" title="Re-trace polygon for selected tube while keeping its Sample ID &amp; metadata" ${state.dissection.selectedRoiId ? "" : "disabled"}>&#8635; Redraw</button>
+        <button type="button" class="histo-icon-btn ${state.dissection.layersOpen ? "active" : ""}" id="dv-btn-layers" title="Toggle consensus / histoplus layers (H)">${ovCnt ? `Layers (${ovCnt})` : "Layers"}</button>
+        <button type="button" class="histo-icon-btn" id="dv-btn-fs" title="Toggle Full Screen (F)">${state.dissection.fullscreen ? "Exit Full" : "&#9974; Full"}</button>
+      </div>
+
+      <div class="histo-body-split">
+        <div class="histo-stage-wrap" id="dissect-stage-wrap">
+          <div class="histo-osd-stage" id="dissect-osd-stage"></div>
+          <svg class="histo-svg-layer ${state.dissection.drawMode ? "is-drawing" : ""}" id="dissect-svg-layer"></svg>
+          <div class="histo-hud-tl">
+            <div class="histo-hud-pill" id="dissect-hud-draft" hidden></div>
+          </div>
+          <div class="histo-hit-card" id="dissect-hit-card" hidden></div>
+          <div class="histo-scalebar" id="dissect-scalebar" hidden></div>
+          <div class="histo-zoom-dock">
+            <button type="button" id="dv-z-in" title="Zoom in">+</button>
+            <button type="button" id="dv-z-out" title="Zoom out">&minus;</button>
+            <button type="button" id="dv-z-fit" title="Fit slide (0)">Fit</button>
+          </div>
+        </div>
+        <div class="histo-inspector" id="dissect-layers-drawer" ${state.dissection.layersOpen ? "" : "hidden"}></div>
+      </div>
+    `;
+
+    centerEl.querySelector("#dv-prev-blk").addEventListener("click", () => stepDissectBlock(-1));
+    centerEl.querySelector("#dv-next-blk").addEventListener("click", () => stepDissectBlock(1));
+    centerEl.querySelector("#dv-btn-fs").addEventListener("click", () => {
+      state.dissection.fullscreen = !state.dissection.fullscreen;
+      document.querySelector("#dissect-workstation")?.classList.toggle("is-fullscreen", state.dissection.fullscreen);
+      centerEl.querySelector("#dv-btn-fs").innerHTML = state.dissection.fullscreen ? "Exit Full" : "&#9974; Full";
+    });
+    centerEl.querySelector("#dv-btn-layers").addEventListener("click", () => {
+      state.dissection.layersOpen = !state.dissection.layersOpen;
+      centerEl.querySelector("#dv-btn-layers").classList.toggle("active", state.dissection.layersOpen);
+      renderDissectLayersInspector();
+    });
+    centerEl.querySelector("#dv-btn-draw").addEventListener("click", () => {
+      if (state.dissection.drawMode && !state.dissection.redrawTargetId) toggleDissectDrawMode(false);
+      else toggleDissectDrawMode(true);
+    });
+    centerEl.querySelector("#dv-btn-redraw").addEventListener("click", () => {
+      if (!state.dissection.selectedRoiId) return;
+      if (state.dissection.redrawTargetId === state.dissection.selectedRoiId) toggleDissectDrawMode(false);
+      else toggleDissectDrawMode(true, { redrawId: state.dissection.selectedRoiId });
+    });
+    centerEl.querySelector("#dv-draw-comp").addEventListener("change", (e) => {
+      if (e.target.value === "__CUSTOM__") {
+        const typed = (window.prompt("Custom compartment / region label:", state.dissection.activeComp) || "").trim().toUpperCase();
+        if (typed) {
+          if (!det.compartments.some((c) => c.name.toUpperCase() === typed)) {
+            det.compartments.push({ name: typed, color: "#eab308" });
+            const opt = document.createElement("option");
+            opt.value = typed;
+            opt.textContent = typed;
+            e.target.insertBefore(opt, e.target.lastElementChild);
+          }
+          state.dissection.activeComp = typed;
+          e.target.value = typed;
+        } else {
+          e.target.value = state.dissection.activeComp;
+        }
+      } else {
+        state.dissection.activeComp = e.target.value;
+      }
+    });
+
+    const svgEl = centerEl.querySelector("#dissect-svg-layer");
+    const stageWrap = centerEl.querySelector("#dissect-stage-wrap");
+    svgEl.addEventListener("mousedown", (e) => {
+      if (!state.dissection.drawMode || e.button !== 0 || e.detail >= 2) return;
+      const pt = screenEventToImagePt(e, stageWrap, info);
+      if (!pt) return;
+      if (e.shiftKey) {
+        state.dissection.isFreehandDrag = true;
+        state.dissection.draftPts = [pt];
+        e.preventDefault();
+        return;
+      }
+      if (state.dissection.draftPts.length >= 3) {
+        const sp0 = imagePtToScreen(state.dissection.draftPts[0][0], state.dissection.draftPts[0][1]);
+        const rect = stageWrap.getBoundingClientRect();
+        if (sp0 && Math.hypot(e.clientX - rect.left - sp0[0], e.clientY - rect.top - sp0[1]) <= 12) {
+          e.preventDefault();
+          finishDissectDraftPolygon();
+          return;
+        }
+      }
+      state.dissection.draftPts.push(pt);
+      redrawDissectSvgAndHud();
+    });
+
+    svgEl.addEventListener("mousemove", (e) => {
+      if (!state.dissection.drawMode) return;
+      const pt = screenEventToImagePt(e, stageWrap, info);
+      if (!pt) return;
+      state.dissection.cursorPt = pt;
+      if (state.dissection.isFreehandDrag) {
+        const last = state.dissection.draftPts[state.dissection.draftPts.length - 1];
+        if (!last || Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= 4) {
+          state.dissection.draftPts.push(pt);
+        }
+      }
+      redrawDissectSvgAndHud();
+    });
+
+    svgEl.addEventListener("dblclick", (e) => {
+      if (!state.dissection.drawMode) return;
+      e.preventDefault();
+      if (state.dissection.draftPts.length >= 3) finishDissectDraftPolygon();
+    });
+
+    renderDissectLayersInspector();
+
+    let OSD;
+    try {
+      OSD = await ensureOpenSeadragon();
+    } catch (err) {
+      if (centerEl.isConnected) {
+        centerEl.innerHTML = `<div style="padding:28px;font-size:13px"><strong class="danger-text">Viewer script unavailable</strong><div class="muted" style="margin-top:6px">${esc(err.message)}</div></div>`;
+      }
+      return;
+    }
+    if (!centerEl.isConnected || centerEl.dataset.slideKey !== targetSlideKey) return;
+
+    const slideEnc = encodeURIComponent(info.slide_id);
+    osdViewer = _createStandardOsd(OSD, centerEl.querySelector("#dissect-osd-stage"), "__DISSECT__", slideEnc, info);
+    _activeOsdSlideKey = targetSlideKey;
+    osdViewer.setMouseNavEnabled(!state.dissection.drawMode);
+
+    osdViewer.addHandler("canvas-key", (e) => {
+      e.preventDefaultAction = true;
+    });
+    osdViewer.addHandler("open", () => {
+      refreshOsdReferenceOverlayLayer("__DISSECT__", state.dissection);
+      redrawDissectSvgAndHud();
+    });
+    osdViewer.addHandler("update-viewport", redrawDissectSvgAndHud);
+    osdViewer.addHandler("animation", redrawDissectSvgAndHud);
+    osdViewer.addHandler("animation-finish", redrawDissectSvgAndHud);
+    osdViewer.addHandler("resize", redrawDissectSvgAndHud);
+    osdViewer.addHandler("canvas-click", async (ev) => {
+      if (state.dissection.drawMode || !ev.quick) return;
+      const base = _getOsdBaseItem();
+      if (!base) return;
+      const imgPt = base.viewerElementToImageCoordinates(ev.position);
+
+      // 1. Hit-test overlaid dissected tube polygons first so clicking any contour selects its LMD images!
+      const curDet = state.dissection.detail;
+      if (state.dissection.showAnnotations && curDet?.annotations?.length) {
+        let hitRoi = null;
+        let bestArea = Infinity;
+        for (const roi of curDet.annotations) {
+          if (roi.hidden) continue;
+          if (_pointInMultiPolyJs(roi.polys, imgPt.x, imgPt.y)) {
+            const ar = Number(roi.area_px2) || 1e18;
+            if (ar < bestArea) {
+              bestArea = ar;
+              hitRoi = roi;
+            }
+          }
+        }
+        if (hitRoi) {
+          state.dissection.selectedRoiId = hitRoi.id;
+          if (hitRoi.sample_id && hitRoi.sample_id !== state.dissection.selectedSampleId) {
+            state.dissection.selectedSampleId = hitRoi.sample_id;
+            _pickDefaultMediaTabForSample(hitRoi.sample_id);
+          }
+          const redrawBtn = document.querySelector("#dv-btn-redraw");
+          if (redrawBtn) redrawBtn.disabled = false;
+          redrawDissectSvgAndHud();
+          renderDissectRightPane();
+          document.querySelector(`[data-droi-card="${CSS.escape(hitRoi.id)}"]`)?.scrollIntoView({ block: "nearest" });
+          return;
+        }
+      }
+
+      // 2. Otherwise inspect active reference GeoJSON layer if enabled
+      if (!state.dissection.activeOverlays.size) return;
+      const hitSeq = ++_histoHitSeq;
+      const imgZoom = base.viewportToImageZoom(osdViewer.viewport.getZoom(true)) || 1;
+      const tol = Math.max(4, 10 / imgZoom);
+      const styleB64 = urlsafeB64Json({
+        o: Array.from(state.dissection.activeOverlays).slice(0, 12),
+        h: Array.from(state.dissection.hiddenOverlayClasses),
+        fo: state.dissection.overlayOpacity,
+      });
+      try {
+        const hit = await api(
+          `/api/projects/__DISSECT__/histo/slides/${slideEnc}/overlay-hit?x=${imgPt.x.toFixed(1)}&y=${imgPt.y.toFixed(1)}&tol=${tol.toFixed(1)}&s=${styleB64}`
+        );
+        if (hitSeq !== _histoHitSeq) return;
+        state.dissection.hitFeature = hit && hit.class ? hit : null;
+        redrawDissectSvgAndHud();
+      } catch (_) {}
+    });
+
+    centerEl.querySelector("#dv-z-in").addEventListener("click", () => osdViewer?.viewport.zoomBy(1.45));
+    centerEl.querySelector("#dv-z-out").addEventListener("click", () => osdViewer?.viewport.zoomBy(1 / 1.45));
+    centerEl.querySelector("#dv-z-fit").addEventListener("click", () => osdViewer?.viewport.goHome());
+  }
+
+  function renderDissectRightPane() {
+    const rp = document.querySelector("#dissect-right-pane");
+    const det = state.dissection.detail;
+    if (!rp || !det) return;
+
+    const rois = det.annotations || [];
+    const tubes = det.tubes || [];
+    const comps = det.compartments || [];
+    const selRoi = rois.find((r) => r.id === state.dissection.selectedRoiId) || null;
+    const activeSid = state.dissection.selectedSampleId || selRoi?.sample_id || tubes[0]?.sample_id || "";
+    const selTube = tubes.find((t) => t.sample_id === activeSid) || tubes[0] || null;
+
+    // Build available media tabs for selected tube / slide
+    const mediaOpts = [];
+    const qcUrl = selTube?.qc_detail_url || selRoi?.qc_detail_url || "";
+    if (qcUrl) mediaOpts.push({ key: "qc", label: "Warped QC", url: qcUrl, fullUrl: qcUrl });
+    for (const role of ["before", "after", "cap"]) {
+      const roleCaps = (selTube?.captures || []).filter((c) => c.role === role);
+      roleCaps.forEach((c, idx) => {
+        mediaOpts.push({
+          key: `${role}:${idx}`,
+          label: c.label,
+          url: c.url,
+          fullUrl: c.full_url,
+        });
+      });
+    }
+    if (det.qc_overview_url) {
+      mediaOpts.push({ key: "overview", label: "Slide Map", url: det.qc_overview_url, fullUrl: det.qc_overview_url });
+    }
+
+    let activeMedia = mediaOpts.find((m) => m.key === state.dissection.mediaTab || m.key.startsWith(`${state.dissection.mediaTab}:`));
+    if (!activeMedia && mediaOpts.length) {
+      activeMedia = mediaOpts[0];
+      state.dissection.mediaTab = activeMedia.key;
+    }
+
+    const tierVal = (selRoi?.confidence_tier || selTube?.confidence_tier || "").toUpperCase();
+    const tierCls = `tier-${tierVal.toLowerCase()}`;
+
+    const tubeSelectHtml =
+      tubes.length > 1
+        ? `<select class="text-in" id="ds-tube-sel" style="width:100%;min-height:27px;padding:2px 8px;font-size:11.5px;font-weight:560">
+            ${tubes
+              .map(
+                (t) =>
+                  `<option value="${esc(t.sample_id)}" ${t.sample_id === selTube?.sample_id ? "selected" : ""}>${esc(t.sample_id)} (${esc(t.compartment)}${t.captures?.length ? ` · ${t.captures.length} img` : ""})</option>`
+              )
+              .join("")}
+          </select>`
+        : selTube
+        ? `<div style="font-weight:600;font-size:12px">${esc(selTube.sample_id)}</div>`
+        : "";
+
+    const mediaCardHtml = `
+      <div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+          <strong style="font-size:12.5px">Mapped Dissected Images</strong>
+          ${tierVal ? `<span class="dissect-tier-badge ${esc(tierCls)}">${esc(tierVal.replace("_PRIORITY", ""))}</span>` : ""}
+        </div>
+        ${tubeSelectHtml ? `<div style="margin-bottom:6px">${tubeSelectHtml}</div>` : ""}
+        ${
+          activeMedia
+            ? `<div class="dissect-media-box">
+                <div class="dissect-media-tabs">
+                  ${mediaOpts
+                    .map(
+                      (m) =>
+                        `<button type="button" class="histo-slide-pill ${m.key === activeMedia.key ? "active" : ""}" data-ds-mtab="${esc(m.key)}" style="padding:2px 8px;font-size:11px">${esc(m.label)}</button>`
+                    )
+                    .join("")}
+                </div>
+                <div class="dissect-media-img-wrap" id="ds-media-zoom" title="Click to enlarge full-resolution capture">
+                  <img src="${esc(activeMedia.url)}" alt="${esc(activeMedia.label)}" />
+                </div>
+              </div>`
+            : `<div class="muted" style="padding:10px;border-radius:8px;background:var(--sidebar);font-size:11.5px">No exported LMD Before/After/Cap images matched for this block yet.</div>`
+        }
+        ${
+          selTube
+            ? `<div class="muted" style="margin-top:6px;font-size:11px;display:flex;flex-wrap:wrap;gap:6px 10px">
+                ${selTube.freedom_stt ? `<span>STT <strong>${esc(selTube.freedom_stt)}</strong></span>` : ""}
+                ${selTube.batch_date ? `<span>Cut <strong>${esc(selTube.batch_date)}</strong></span>` : ""}
+                ${selTube.strip_tube ? `<span>${esc(selTube.strip_tube)}</span>` : ""}
+                ${selTube.excel_area_um2 ? `<span>LMD <strong>${Math.round(selTube.excel_area_um2).toLocaleString()} µm²</strong></span>` : ""}
+              </div>`
+            : ""
+        }
+      </div>
+    `;
+
+    // Un-contoured tubes on a WSI block that can be traced in 1 click
+    const contouredSids = new Set(rois.map((r) => r.sample_id).filter(Boolean));
+    const untracedTubes = det.wsi_info ? tubes.filter((t) => t.sample_id && !contouredSids.has(t.sample_id)) : [];
+    const untracedHtml = untracedTubes.length
+      ? `<div style="display:flex;flex-direction:column;gap:4px;margin-bottom:6px">
+          ${untracedTubes
+            .map(
+              (ut) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;border-radius:7px;border:1px dashed var(--edge);font-size:11px">
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(ut.sample_id)}"><strong>${esc(ut.sample_id)}</strong> <span class="muted">(${esc(ut.compartment)})</span></span>
+                <button type="button" class="mini-btn" data-ds-trace="${esc(ut.sample_id)}" data-ds-tcomp="${esc(ut.compartment)}" style="min-height:21px;padding:1px 6px">+ Trace</button>
+              </div>`
+            )
+            .join("")}
+        </div>`
+      : "";
+
+    const roiCardsHtml = !rois.length
+      ? `<div class="muted" style="font-size:11.5px;padding:4px 0">${det.wsi_info ? "No polygons on this WSI yet. Click <strong>Draw ROI (P)</strong> or <strong>+ Trace</strong> above." : "No WSI scan available for polygon overlay."}</div>`
+      : rois
+          .map((r) => {
+            const isSel = r.id === state.dissection.selectedRoiId;
+            const isRev = r.confidence_tier === "REVIEW_PRIORITY";
+            const compOpts = comps
+              .map((c) => `<option value="${esc(c.name)}" ${c.name === r.compartment ? "selected" : ""}>${esc(c.name)}</option>`)
+              .join("");
+            return `<div class="histo-roi-item ${isSel ? "is-selected" : ""}" data-droi-card="${esc(r.id)}">
+              <div style="display:flex;align-items:center;gap:5px">
+                <input type="checkbox" data-droi-vis="${esc(r.id)}" ${!r.hidden ? "checked" : ""} title="Show/hide contour" />
+                <span style="width:9px;height:9px;border-radius:50%;background:${esc(r.color)};flex-shrink:0"></span>
+                <input type="text" class="histo-roi-name-in" data-droi-rename="${esc(r.id)}" value="${esc(r.name)}" title="Click to rename annotation" />
+                ${
+                  isRev
+                    ? `<button type="button" class="mini-btn" data-droi-verify="${esc(r.id)}" title="Mark contour verified" style="padding:2px 5px;min-height:22px;color:var(--green)">&#10003;</button>`
+                    : ""
+                }
+                <button type="button" class="mini-btn" data-droi-fly="${esc(r.id)}" title="Zoom to contour &amp; show LMD images" style="padding:2px 5px;min-height:22px">&#8982;</button>
+                <button type="button" class="mini-btn" data-droi-redraw="${esc(r.id)}" title="Re-trace polygon on WSI" style="padding:2px 5px;min-height:22px">&#8635;</button>
+                <button type="button" class="mini-btn" data-droi-del="${esc(r.id)}" title="Delete contour" style="padding:2px 5px;min-height:22px">&times;</button>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                <select class="text-in" data-droi-comp="${esc(r.id)}" style="min-height:22px;padding:1px 6px;font-size:11px;width:auto;max-width:138px">
+                  ${compOpts}
+                  <option value="__CUSTOM__">+ Custom…</option>
+                </select>
+                <span class="muted" style="font-variant-numeric:tabular-nums;font-size:11px">${esc(fmtAreaUm2(r.area_um2, r.area_px2))}</span>
+              </div>
+              ${
+                r.review_flags?.length
+                  ? `<div style="font-size:10.5px;color:var(--amber)">Flags: ${esc(r.review_flags.join(", "))}</div>`
+                  : ""
+              }
+            </div>`;
+          })
+          .join("");
+
+    rp.innerHTML = `
+      ${mediaCardHtml}
+
+      <div style="border-top:1px solid var(--line);padding-top:10px;display:flex;flex-direction:column;gap:6px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <strong style="font-size:12.5px">WSI Contours (${rois.length})</strong>
+          <label style="display:flex;align-items:center;gap:4px;font-size:11px;cursor:pointer" title="Show/hide all contours (V)">
+            <input type="checkbox" id="ds-all-vis" ${state.dissection.showAnnotations ? "checked" : ""} />
+            Show
+          </label>
+        </div>
+        ${untracedHtml}
+        <div style="display:flex;flex-direction:column;gap:6px">${roiCardsHtml}</div>
+        ${
+          det.has_pipeline_backup
+            ? `<button type="button" class="ghost-btn" id="ds-restore-bak" style="margin-top:4px;min-height:27px;font-size:11.5px">Restore Pipeline Original</button>`
+            : ""
+        }
+      </div>
+    `;
+
+    rp.querySelector("#ds-tube-sel")?.addEventListener("change", (e) => {
+      state.dissection.selectedSampleId = e.target.value;
+      const matchRoi = rois.find((r) => r.sample_id === e.target.value);
+      if (matchRoi) {
+        state.dissection.selectedRoiId = matchRoi.id;
+        flyToRoi(matchRoi);
+        redrawDissectSvgAndHud();
+      }
+      _pickDefaultMediaTabForSample(e.target.value);
+      if (!det.wsi_info) mountDissectCenterAndRight();
+      else renderDissectRightPane();
+    });
+
+    rp.querySelectorAll("[data-ds-mtab]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        state.dissection.mediaTab = btn.dataset.dsMtab;
+        if (!det.wsi_info && btn.dataset.dsMtab.includes(":")) {
+          const [role, idxStr] = btn.dataset.dsMtab.split(":");
+          const roleCaps = (selTube?.captures || []).filter((c) => c.role === role);
+          const targetCap = roleCaps[Number(idxStr) || 0];
+          const fullIdx = (selTube?.captures || []).indexOf(targetCap);
+          if (fullIdx >= 0) state.dissection.captureIdx = fullIdx;
+          mountDissectCenterAndRight();
+        } else {
+          renderDissectRightPane();
+        }
+      })
+    );
+
+    rp.querySelector("#ds-media-zoom")?.addEventListener("click", () => {
+      if (!activeMedia) return;
+      openSheet(
+        `${selTube?.sample_id || det.block.block_id} — ${activeMedia.label}`,
+        `<div style="background:#141417;border-radius:10px;padding:8px;display:flex;justify-content:center;max-height:78vh;overflow:auto">
+          <img src="${esc(activeMedia.fullUrl)}" alt="${esc(activeMedia.label)}" style="max-width:100%;height:auto;object-fit:contain" />
+        </div>`,
+        null,
+        true
+      );
+    });
+
+    rp.querySelector("#ds-all-vis")?.addEventListener("change", (e) => {
+      state.dissection.showAnnotations = e.target.checked;
+      redrawDissectSvgAndHud();
+    });
+
+    rp.querySelectorAll("[data-ds-trace]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        state.dissection.selectedSampleId = btn.dataset.dsTrace;
+        toggleDissectDrawMode(true, {
+          traceSampleId: btn.dataset.dsTrace,
+          compartment: btn.dataset.dsTcomp || state.dissection.activeComp,
+        });
+        toast(`Click on the H&E slide to trace ${btn.dataset.dsTrace}`);
+      })
+    );
+
+    rp.querySelectorAll("[data-droi-vis]").forEach((chk) =>
+      chk.addEventListener("change", () => {
+        const hit = rois.find((x) => x.id === chk.dataset.droiVis);
+        if (hit) {
+          hit.hidden = !chk.checked;
+          redrawDissectSvgAndHud();
+        }
+      })
+    );
+
+    rp.querySelectorAll("[data-droi-fly]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const hit = rois.find((x) => x.id === btn.dataset.droiFly);
+        if (!hit) return;
+        state.dissection.selectedRoiId = hit.id;
+        if (hit.sample_id) {
+          state.dissection.selectedSampleId = hit.sample_id;
+          _pickDefaultMediaTabForSample(hit.sample_id);
+        }
+        const redrawBtn = document.querySelector("#dv-btn-redraw");
+        if (redrawBtn) redrawBtn.disabled = false;
+        flyToRoi(hit);
+        redrawDissectSvgAndHud();
+        renderDissectRightPane();
+      })
+    );
+
+    rp.querySelectorAll("[data-droi-redraw]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const hit = rois.find((x) => x.id === btn.dataset.droiRedraw);
+        if (!hit) return;
+        state.dissection.selectedRoiId = hit.id;
+        flyToRoi(hit);
+        toggleDissectDrawMode(true, { redrawId: hit.id, compartment: hit.compartment });
+        toast(`Trace replacement contour for ${hit.name}`);
+      })
+    );
+
+    rp.querySelectorAll("[data-droi-verify]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const hit = rois.find((x) => x.id === btn.dataset.droiVerify);
+        if (!hit) return;
+        hit.confidence_tier = "VERIFIED";
+        hit.review_flags = [];
+        hit.name = hit.name.replace(/\s*\[REVIEW\]\s*/gi, " ").trim();
+        await persistDissectAnnotations(det.block.block_key);
+        toast("Marked contour verified");
+      })
+    );
+
+    rp.querySelectorAll("[data-droi-rename]").forEach((inp) => {
+      inp.addEventListener("focus", () => {
+        const hit = rois.find((x) => x.id === inp.dataset.droiRename);
+        if (hit) {
+          state.dissection.selectedRoiId = hit.id;
+          if (hit.sample_id && hit.sample_id !== state.dissection.selectedSampleId) {
+            state.dissection.selectedSampleId = hit.sample_id;
+            _pickDefaultMediaTabForSample(hit.sample_id);
+          }
+          const redrawBtn = document.querySelector("#dv-btn-redraw");
+          if (redrawBtn) redrawBtn.disabled = false;
+          redrawDissectSvgAndHud();
+        }
+      });
+      inp.addEventListener("change", async () => {
+        const hit = rois.find((x) => x.id === inp.dataset.droiRename);
+        const val = inp.value.trim();
+        if (!hit || !val || hit.name === val) {
+          if (hit) inp.value = hit.name;
+          return;
+        }
+        const prev = hit.name;
+        hit.name = val;
+        try {
+          await persistDissectAnnotations(det.block.block_key);
+        } catch (_) {
+          hit.name = prev;
+          renderDissectRightPane();
+        }
+      });
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          inp.blur();
+        }
+      });
+    });
+
+    rp.querySelectorAll("[data-droi-comp]").forEach((sel) =>
+      sel.addEventListener("change", async () => {
+        const hit = rois.find((x) => x.id === sel.dataset.droiComp);
+        if (!hit) return;
+        let nextComp = sel.value;
+        if (nextComp === "__CUSTOM__") {
+          const typed = (window.prompt("Custom compartment label:", hit.compartment) || "").trim().toUpperCase();
+          if (!typed) {
+            sel.value = hit.compartment;
+            return;
+          }
+          nextComp = typed;
+        }
+        const prevC = hit.compartment;
+        hit.compartment = nextComp;
+        const cMatch = comps.find((c) => c.name.toUpperCase() === nextComp.toUpperCase());
+        if (cMatch) hit.color = cMatch.color;
+        try {
+          await persistDissectAnnotations(det.block.block_key);
+        } catch (_) {
+          hit.compartment = prevC;
+          renderDissectRightPane();
+        }
+      })
+    );
+
+    rp.querySelectorAll("[data-droi-del]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const prev = det.annotations.map((a) => ({ ...a }));
+        det.annotations = det.annotations.filter((x) => x.id !== btn.dataset.droiDel);
+        if (state.dissection.selectedRoiId === btn.dataset.droiDel) state.dissection.selectedRoiId = "";
+        try {
+          await persistDissectAnnotations(det.block.block_key);
+          toast("Removed dissection contour");
+        } catch (_) {
+          det.annotations = prev;
+          redrawDissectSvgAndHud();
+          renderDissectRightPane();
+        }
+      })
+    );
+
+    rp.querySelector("#ds-restore-bak")?.addEventListener("click", () => {
+      openConfirmSheet(
+        "Restore pipeline original contours?",
+        `This resets ${det.geojson_file} back to the original pipeline registration output (a backup of your current edits is saved automatically).`,
+        async () => {
+          await persistDissectAnnotations(det.block.block_key, "restore_pipeline_backup");
+          toast("Restored original pipeline GeoJSON");
+        }
+      );
+    });
+  }
+
+  async function openDissectionConfigSheet() {
+    let ov = state.dissection.overview;
+    if (!ov) ov = await loadDissectionOverview(true);
+    const cfg = ov?.config || {};
+    const sum = ov?.summary || {};
+    const eng = ov?.engine || {};
+    const engBadge = eng.gpu_accelerated ? `GPU (${eng.gpu_name} · nvJPEG)` : "CPU Multi-thread";
+
+    openSheet("Dissection Mapping Folders", `
+      <form id="f-dissect-cfg" class="modal-body">
+        <div class="input-card" style="padding:10px 12px;font-size:12.5px">
+          <div><strong>${sum.wsi_overlaid_blocks || 0}</strong> WSI slides overlaid &middot; <strong>${sum.total_tubes || 0}</strong> dissected tubes &middot; <strong>${(sum.total_mapped_images || 0).toLocaleString()}</strong> LMD captures</div>
+          <div class="muted" style="margin-top:3px">Server Renderer: <strong>${esc(engBadge)}</strong></div>
+        </div>
+        <label class="field">Dissection Mapping Root Folder
+          <input type="text" id="dc-root" value="${esc(cfg.root_dir || "")}" placeholder="/path/to/Dissection_Mapping" />
+        </label>
+        <label class="field">Master Dissection Mapping Workbook (.xlsx)
+          <input type="text" id="dc-xlsx" value="${esc(cfg.master_xlsx || "")}" placeholder="/path/to/Master_Dissection_Image_Mapping.xlsx" />
+        </label>
+        <label class="field">WSI Registered GeoJSON Folder (editable working contours)
+          <input type="text" id="dc-geo" value="${esc(cfg.geojson_dir || "")}" placeholder="/path/to/WSI_GeoJSON_Annotations/geojson" />
+        </label>
+        <label class="field">Mapped LMD TIFF Images Folder (Before / After / Cap)
+          <input type="text" id="dc-map" value="${esc(cfg.mapped_images_dir || "")}" placeholder="/path/to/Mapped_Images" />
+        </label>
+        <div class="modal-btns">
+          <button type="button" class="ghost-btn" id="dc-reset" style="margin-right:auto">Reset Defaults</button>
+          <button type="button" class="ghost-btn" id="dc-cancel">Cancel</button>
+          <button type="submit" class="primary-btn" id="dc-save">Save &amp; Rescan</button>
+        </div>
+      </form>
+    `, (root) => {
+      root.querySelector("#dc-cancel").addEventListener("click", closeSheet);
+      root.querySelector("#dc-reset").addEventListener("click", async () => {
+        state.dissection.overview = await api("/api/dissection/config", {
+          method: "PUT",
+          body: { reset_defaults: true },
+        });
+        state.dissection.selectedBlockKey = "";
+        state.dissection.detail = null;
+        closeSheet();
+        toast("Reset Dissection folders to defaults");
+        renderChrome();
+        renderCanvas();
+      });
+      root.querySelector("#f-dissect-cfg").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = root.querySelector("#dc-save");
+        btn.disabled = true;
+        btn.textContent = "Scanning…";
+        try {
+          state.dissection.overview = await api("/api/dissection/config", {
+            method: "PUT",
+            body: {
+              root_dir: root.querySelector("#dc-root").value,
+              master_xlsx: root.querySelector("#dc-xlsx").value,
+              geojson_dir: root.querySelector("#dc-geo").value,
+              mapped_images_dir: root.querySelector("#dc-map").value,
+            },
+          });
+          state.dissection.selectedBlockKey = "";
+          state.dissection.detail = null;
+          closeSheet();
+          toast("Rescanned dissection mapping workspace");
+          renderChrome();
+          renderCanvas();
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = "Save & Rescan";
+          toast(err.message || "Failed to update dissection folders");
         }
       });
     });

@@ -889,6 +889,16 @@ def get_patient_slides_detail(project_slug: str, block_id: str) -> dict[str, Any
 
 
 def _resolve_slide_record(project_slug: str, slide_id: str) -> dict[str, Any]:
+    if project_slug == "__DISSECT__":
+        didx = build_dissection_workspace_index()
+        rec = didx["_wsi_slides_by_id"].get(slide_id)
+        if not rec:
+            didx = build_dissection_workspace_index(force=True)
+            rec = didx["_wsi_slides_by_id"].get(slide_id)
+        if not rec:
+            raise KeyError(f"Dissection WSI slide not found: {slide_id}")
+        _assert_safe_histo_path(Path(rec["path"]))
+        return rec
     idx = build_project_histo_index(project_slug)
     rec = idx["_slides_by_id"].get(slide_id)
     if not rec:
@@ -1521,11 +1531,18 @@ _OVERLAY_LOCK = threading.Lock()
 
 
 def _get_loaded_overlay(project_slug: str, overlay_id: str) -> tuple[dict[str, Any], OverlaySpatialIndex]:
-    idx = build_project_histo_index(project_slug)
-    ov_meta = idx["_overlays_by_id"].get(overlay_id)
-    if not ov_meta:
-        idx = build_project_histo_index(project_slug, force=True)
+    if project_slug == "__DISSECT__":
+        didx = build_dissection_workspace_index()
+        ov_meta = didx["_wsi_overlays_by_id"].get(overlay_id)
+        if not ov_meta:
+            didx = build_dissection_workspace_index(force=True)
+            ov_meta = didx["_wsi_overlays_by_id"].get(overlay_id)
+    else:
+        idx = build_project_histo_index(project_slug)
         ov_meta = idx["_overlays_by_id"].get(overlay_id)
+        if not ov_meta:
+            idx = build_project_histo_index(project_slug, force=True)
+            ov_meta = idx["_overlays_by_id"].get(overlay_id)
     if not ov_meta:
         raise KeyError(f"Overlay not found: {overlay_id}")
     fp = Path(ov_meta["path"])
@@ -2070,3 +2087,1091 @@ def save_slide_annotations(project_slug: str, slide_id: str, items: list[dict[st
     rec["annotation_count"] = len(features)
     invalidate_index_cache(project_slug)
     return get_slide_annotations(project_slug, slide_id)
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Dissection Workspace (WSI Registered Contours + Mapped LMD Captures)
+# ---------------------------------------------------------------------------
+
+_DISSECT_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+_DISSECT_LOCK = threading.Lock()
+_MAPPED_IMG_CACHE: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+_MAPPED_IMG_LOCK = threading.Lock()
+
+PROJECT_CODE_ALIASES: dict[str, str] = {
+    "NP": "Nasal_Polyp",
+    "AP": "Nasal_Polyp",
+    "NASAL_POLYP": "Nasal_Polyp",
+    "NASAL POLYPS": "Nasal_Polyp",
+    "IP": "Inverted_Papilloma",
+    "INVERTED_PAPILLOMA": "Inverted_Papilloma",
+    "HNSCCUP": "Unknown_Primary",
+    "HNSCUP": "Unknown_Primary",
+    "UNKNOWN_PRIMARY": "Unknown_Primary",
+    "SNUC": "Sinonasal_Malignancies",
+    "SNM": "Sinonasal_Malignancies",
+    "SINONASAL_MALIGNANCIES": "Sinonasal_Malignancies",
+}
+
+
+def invalidate_dissection_cache() -> None:
+    with _DISSECT_LOCK:
+        _DISSECT_CACHE.clear()
+
+
+def _default_dissection_workspace_config() -> dict[str, Any]:
+    projects_dir = db.get_paths()["projects_dir"]
+    candidates = [
+        projects_dir.parent / "Dissection_Mapping",
+        projects_dir / "Dissection_Mapping",
+    ]
+    root = next((c for c in candidates if c.is_dir()), candidates[0])
+    try:
+        _assert_safe_histo_path(root, allow_missing_leaf=True)
+    except Exception:
+        root = candidates[-1]
+
+    master_xlsx = root / "Master_Dissection_Image_Mapping.xlsx"
+    wsi_ann_root = root / "WSI_GeoJSON_Annotations"
+    geojson_dir = wsi_ann_root / "geojson"
+    backup_dir = wsi_ann_root / "geojson_pipeline_backup"
+    qc_dir = wsi_ann_root / "qc_overlays"
+    mapped_dir = root / "Mapped_Images"
+
+    return {
+        "root_dir": str(root),
+        "master_xlsx": str(master_xlsx) if master_xlsx.is_file() else "",
+        "geojson_dir": str(geojson_dir),
+        "backup_geojson_dir": str(backup_dir) if backup_dir.is_dir() else "",
+        "qc_overlays_dir": str(qc_dir) if qc_dir.is_dir() else "",
+        "mapped_images_dir": str(mapped_dir) if mapped_dir.is_dir() else str(mapped_dir),
+        "customized": False,
+    }
+
+
+def get_dissection_workspace_config() -> dict[str, Any]:
+    defaults = _default_dissection_workspace_config()
+    with db.connect() as conn:
+        row = conn.execute("SELECT value FROM user_kv WHERE key = 'dissection_workspace_config'").fetchone()
+    if not row or not row["value"]:
+        return defaults
+    try:
+        saved = json.loads(row["value"])
+        if not isinstance(saved, dict):
+            return defaults
+    except Exception:
+        return defaults
+
+    root_s = str(saved.get("root_dir") or defaults["root_dir"]).strip()
+    root = Path(root_s).expanduser()
+    try:
+        _assert_safe_histo_path(root, allow_missing_leaf=True)
+    except Exception:
+        return defaults
+
+    def _pick(key: str, fallback: Path, is_file: bool = False) -> str:
+        raw = str(saved.get(key) or "").strip()
+        cand = Path(raw).expanduser() if raw else fallback
+        try:
+            _assert_safe_histo_path(cand, allow_missing_leaf=True)
+        except Exception:
+            return ""
+        if is_file:
+            return str(cand) if cand.is_file() else ""
+        return str(cand)
+
+    wsi_ann_root = root / "WSI_GeoJSON_Annotations"
+    return {
+        "root_dir": str(root),
+        "master_xlsx": _pick("master_xlsx", root / "Master_Dissection_Image_Mapping.xlsx", is_file=True),
+        "geojson_dir": _pick("geojson_dir", wsi_ann_root / "geojson"),
+        "backup_geojson_dir": _pick("backup_geojson_dir", wsi_ann_root / "geojson_pipeline_backup"),
+        "qc_overlays_dir": _pick("qc_overlays_dir", wsi_ann_root / "qc_overlays"),
+        "mapped_images_dir": _pick("mapped_images_dir", root / "Mapped_Images"),
+        "customized": True,
+    }
+
+
+def save_dissection_workspace_config(payload: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("reset_defaults"):
+        with db.connect() as conn:
+            conn.execute("DELETE FROM user_kv WHERE key = 'dissection_workspace_config'")
+        invalidate_dissection_cache()
+        return get_dissection_workspace_config()
+
+    clean: dict[str, str] = {}
+    for key in ("root_dir", "master_xlsx", "geojson_dir", "qc_overlays_dir", "mapped_images_dir"):
+        val = str(payload.get(key) or "").strip()
+        if not val:
+            continue
+        p = Path(val).expanduser()
+        _assert_safe_histo_path(p, allow_missing_leaf=(key == "geojson_dir"))
+        clean[key] = str(p)
+
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO user_kv (key, value, updated_at) VALUES ('dissection_workspace_config', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (json.dumps(clean), db.now_iso()),
+        )
+    invalidate_dissection_cache()
+    return get_dissection_workspace_config()
+
+
+def _normalize_dissection_compartment(raw_val: str, project_slug: str = "") -> str:
+    s = re.sub(r"^LCM[_\-\s]+", "", str(raw_val or "").strip(), flags=re.IGNORECASE)
+    s = re.sub(r"[_\-\s]+\d+$", "", s).strip().upper()
+    if s in ("EPI", "EPITHELIUM", "EPITHELIAL"):
+        return "EPITHELIAL"
+    if s in ("SEROMUCOSAL", "SEROMUCOUS", "SEROMUCOGLAND", "SMG", "GLAND", "GLANDULAR"):
+        return "SEROMUCOGLAND"
+    if s in ("IMMUNE", "LYMPHOCYTE", "LYMPHOCYTES", "STROMA", "STROMAL"):
+        return "STROMAL" if project_slug in ("Nasal_Polyp", "NP") or s in ("STROMA", "STROMAL") else "IMMUNE"
+    if s in ("TUM", "TUMOUR", "TUMOR"):
+        return "TUMOR"
+    return s or "ROI"
+
+
+def _strip_mapped_prefix(rel_path: str) -> str:
+    s = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
+    if s.lower().startswith("mapped_images/"):
+        s = s[len("mapped_images/") :]
+    return s
+
+
+def _resolve_project_code(raw_code: str, db_projects: dict[str, str]) -> tuple[str, str]:
+    c = str(raw_code or "").strip()
+    if not c:
+        return "UNMAPPED", "Unmapped / Pending Prep"
+    up = c.upper()
+    if c in db_projects:
+        return c, db_projects[c]
+    mapped = PROJECT_CODE_ALIASES.get(up)
+    if mapped and mapped in db_projects:
+        return mapped, db_projects[mapped]
+    for slug, pname in db_projects.items():
+        if slug.upper() == up or pname.upper() == up:
+            return slug, pname
+    if mapped:
+        return mapped, mapped.replace("_", " ")
+    return c, c.replace("_", " ")
+
+
+def _parse_geojson_summary_fast(fp: Path, project_slug: str) -> dict[str, Any]:
+    try:
+        doc = _loads_json(fp.read_bytes())
+    except Exception:
+        return {"polygon_count": 0, "review_count": 0, "block_id": "", "sample_ids": [], "compartments": []}
+    poly_cnt = 0
+    rev_cnt = 0
+    block_id = ""
+    sids: list[str] = []
+    comps: list[str] = []
+    for f in _iter_geojson_features(doc):
+        gt = (f.get("geometry") or {}).get("type")
+        if gt not in ("Polygon", "MultiPolygon"):
+            continue
+        poly_cnt += 1
+        p = f.get("properties") if isinstance(f.get("properties"), dict) else {}
+        meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
+        if not block_id and meta.get("block_id"):
+            block_id = str(meta["block_id"]).strip()
+        sid = str(meta.get("sample_id") or "").strip()
+        if sid and sid not in sids:
+            sids.append(sid)
+        tier = str(meta.get("confidence_tier") or "").strip().upper()
+        nm = str(p.get("name") or "")
+        if tier == "REVIEW_PRIORITY" or "[REVIEW]" in nm.upper():
+            rev_cnt += 1
+        cls_name, _, _ = _describe_feature(p)
+        comp = _normalize_dissection_compartment(cls_name or str(meta.get("resolved_compartment") or ""), project_slug)
+        if comp and comp not in comps:
+            comps.append(comp)
+    return {
+        "polygon_count": poly_cnt,
+        "review_count": rev_cnt,
+        "block_id": block_id,
+        "sample_ids": sids,
+        "compartments": comps,
+    }
+
+
+def build_dissection_workspace_index(force: bool = False) -> dict[str, Any]:
+    from . import sync
+
+    u = db.current_user()
+    uname = u["username"] if u else "_anon"
+    paths = db.get_paths()
+    cfg = get_dissection_workspace_config()
+
+    xlsx_path = Path(cfg["master_xlsx"]) if cfg["master_xlsx"] else None
+    gdir_path = Path(cfg["geojson_dir"]) if cfg["geojson_dir"] else None
+    xlsx_mtime = xlsx_path.stat().st_mtime_ns if (xlsx_path and xlsx_path.is_file()) else 0
+    gdir_mtime = gdir_path.stat().st_mtime_ns if (gdir_path and gdir_path.is_dir()) else 0
+
+    cache_key = (str(paths["projects_dir"]), str(paths["data_dir"]), uname, cfg["root_dir"], xlsx_mtime, gdir_mtime)
+    now_t = time.monotonic()
+    if not force:
+        with _DISSECT_LOCK:
+            hit = _DISSECT_CACHE.get(cache_key)
+            if hit and (now_t - hit[0]) < 15.0:
+                return hit[1]
+
+    with db.connect() as conn:
+        prows = conn.execute("SELECT slug, name FROM projects WHERE archived = 0 ORDER BY name").fetchall()
+    db_projects = {r["slug"]: r["name"] for r in prows}
+
+    # 1. Collect all physical WSI slides & reference overlays across all active projects' slide_dirs
+    wsi_by_proj_and_tok: dict[tuple[str, str], dict[str, Any]] = {}
+    wsi_by_tok_any: dict[str, tuple[str, dict[str, Any]]] = {}
+    wsi_blocks_seed: dict[str, dict[str, Any]] = {}
+    dissect_slides_by_id: dict[str, dict[str, Any]] = {}
+    dissect_overlays_by_id: dict[str, dict[str, Any]] = {}
+    seen_phys_wsi: set[str] = set()
+
+    for pslug, pname in db_projects.items():
+        try:
+            pidx = build_project_histo_index(pslug)
+        except Exception:
+            continue
+        for sid_k, srec in pidx["_slides_by_id"].items():
+            if srec["kind"] == "wsi":
+                dissect_slides_by_id[sid_k] = srec
+                seen_phys_wsi.add(srec["path"])
+                for ov in srec.get("overlays", []):
+                    dissect_overlays_by_id[ov["id"]] = ov
+        for bid, slist in pidx["_patient_slides"].items():
+            wsi_slides = [s for s in slist if s["kind"] == "wsi"]
+            if not wsi_slides:
+                continue
+            s0 = wsi_slides[0]
+            bkey = f"{pslug}::{bid}"
+            wsi_blocks_seed[bkey] = {
+                "project_slug": pslug,
+                "project_name": pname,
+                "block_id": bid,
+                "short_id": s0["stem"],
+                "wsi_slide": s0,
+            }
+            for tok in [s0["stem"].lower(), *_block_tokens(bid)]:
+                wsi_by_proj_and_tok.setdefault((pslug, tok), s0)
+                wsi_by_tok_any.setdefault(tok, (pslug, s0))
+
+        # Also index any physical WSI scan in this project's slide_dirs whose block lives in a sibling project (e.g. IP)
+        pcfg = pidx.get("config") or {}
+        ov_by_stem_local: dict[str, list[dict[str, Any]]] = {}
+        for odir_s in [*pcfg.get("overlay_dirs", []), *pcfg.get("slide_dirs", [])]:
+            odir = Path(odir_s)
+            if not odir.is_dir():
+                continue
+            try:
+                _assert_safe_histo_path(odir)
+            except Exception:
+                continue
+            for fn in sorted(os.listdir(odir)):
+                low = fn.lower()
+                if not low.endswith(GEOJSON_EXTS):
+                    continue
+                fp = odir / fn
+                if not fp.is_file():
+                    continue
+                fp_str = str(fp.resolve(strict=False))
+                raw_stem = fn[:-8] if low.endswith(".geojson") else fn[:-9]
+                ov_id = _make_overlay_id("dissect", fp_str)
+                ov_kb = max(1, fp.stat().st_size // 1024)
+                for m_sep in re.finditer(r"[_-]", raw_stem):
+                    pfx = raw_stem[: m_sep.start()].lower()
+                    sfx = raw_stem[m_sep.end() :].lstrip("_- ") or raw_stem
+                    if pfx:
+                        ov_obj = {"id": ov_id, "name": fn, "label": sfx, "path": fp_str, "size_kb": ov_kb}
+                        ov_by_stem_local.setdefault(pfx, []).append(ov_obj)
+                        dissect_overlays_by_id[ov_id] = ov_obj
+
+        for sdir_s in pcfg.get("slide_dirs", []):
+            sdir = Path(sdir_s)
+            if not sdir.is_dir():
+                continue
+            try:
+                _assert_safe_histo_path(sdir)
+            except Exception:
+                continue
+            for fn in sorted(os.listdir(sdir)):
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in ALL_SLIDE_EXTS:
+                    continue
+                fp = sdir / fn
+                if not fp.is_file():
+                    continue
+                fp_str = str(fp.resolve(strict=False))
+                if fp_str in seen_phys_wsi:
+                    continue
+                seen_phys_wsi.add(fp_str)
+                stem = _slide_stem(fn)
+                stem_low = stem.lower()
+                stem_compact = stem_low.replace("_", "").replace("-", "")
+                sid_new = _make_slide_id("dissect", "wsi", fp_str)
+                ovs = list({o["id"]: o for o in [*ov_by_stem_local.get(stem_low, []), *ov_by_stem_local.get(stem_compact, [])]}.values())
+                srec_new = {
+                    "slide_id": sid_new,
+                    "kind": "wsi",
+                    "stage": "H&E WSI",
+                    "label": f"H&E · {fn}",
+                    "short_label": stem,
+                    "filename": fn,
+                    "stem": stem,
+                    "path": fp_str,
+                    "size_mb": round(fp.stat().st_size / (1024 * 1024), 1),
+                    "overlays": ovs,
+                    "annotation_count": 0,
+                    "block_ids": [],
+                }
+                dissect_slides_by_id[sid_new] = srec_new
+                wsi_by_tok_any.setdefault(stem_low, (pslug, srec_new))
+                wsi_by_tok_any.setdefault(stem_compact, (pslug, srec_new))
+
+    # 2. Scan WSI_GeoJSON_Annotations/geojson/*.geojson
+    geojson_by_stem: dict[str, Path] = {}
+    if gdir_path and gdir_path.is_dir():
+        try:
+            _assert_safe_histo_path(gdir_path)
+            for fn in sorted(os.listdir(gdir_path)):
+                if fn.lower().endswith(".geojson") and not fn.startswith("."):
+                    fp = gdir_path / fn
+                    if fp.is_file():
+                        geojson_by_stem[_slide_stem(fn).lower()] = fp
+        except Exception:
+            pass
+
+    # 3. Parse Master_Dissection_Image_Mapping.xlsx (SubImage_Mapping + Region_Summary)
+    captures_by_sample: dict[str, list[dict[str, Any]]] = {}
+    tubes_by_block: dict[str, list[dict[str, Any]]] = {}
+    blocks_meta: dict[str, dict[str, Any]] = {}
+    tok_to_known_bkeys: dict[str, list[str]] = {}
+
+    def _register_block_tokens(bkey: str, bid: str, short_id: str) -> None:
+        for t in [short_id.lower(), *_block_tokens(bid)]:
+            if t and bkey not in tok_to_known_bkeys.setdefault(t, []):
+                tok_to_known_bkeys[t].append(bkey)
+
+    def _ensure_block(pslug: str, pname: str, bid: str, short_hint: str = "") -> dict[str, Any]:
+        bkey = f"{pslug}::{bid}"
+        if bkey in blocks_meta:
+            if short_hint and not blocks_meta[bkey]["short_id"]:
+                blocks_meta[bkey]["short_id"] = short_hint
+            return blocks_meta[bkey]
+        seed = wsi_blocks_seed.get(bkey)
+        wsi_s = seed["wsi_slide"] if seed else None
+        cand_toks = ([short_hint.lower(), short_hint.lower().replace("_", "").replace("-", "")] if short_hint else []) + _block_tokens(bid)
+        if not wsi_s:
+            for tok in cand_toks:
+                if not tok:
+                    continue
+                wsi_s = wsi_by_proj_and_tok.get((pslug, tok))
+                if wsi_s:
+                    break
+        if not wsi_s:
+            for tok in cand_toks:
+                if not tok:
+                    continue
+                any_hit = wsi_by_tok_any.get(tok)
+                if any_hit:
+                    wsi_s = any_hit[1]
+                    break
+        short_id = wsi_s["stem"] if wsi_s else (short_hint or (_block_tokens(bid)[-1] if _block_tokens(bid) else bid))
+        rec = {
+            "block_key": bkey,
+            "project_slug": pslug,
+            "project_name": pname,
+            "block_id": bid,
+            "short_id": short_id,
+            "wsi_slide": wsi_s,
+            "geojson_path": None,
+            "polygon_count": 0,
+            "review_count": 0,
+            "compartments": [],
+            "sample_ids": [],
+        }
+        blocks_meta[bkey] = rec
+        if pslug != "UNMAPPED":
+            _register_block_tokens(bkey, bid, short_id)
+        return rec
+
+    for bkey, seed in wsi_blocks_seed.items():
+        _ensure_block(seed["project_slug"], seed["project_name"], seed["block_id"], seed["short_id"])
+
+    if xlsx_path and xlsx_path.is_file():
+        try:
+            _assert_safe_histo_path(xlsx_path)
+            sheets = sync._xlsx_sheets_matrices(xlsx_path.read_bytes())
+        except Exception:
+            sheets = []
+
+        if len(sheets) >= 1 and sheets[0]:
+            sh0 = sheets[0]
+            h0 = {str(col).strip(): idx for idx, col in enumerate(sh0[0])}
+            g0 = lambda r, k: (str(r[h0[k]]).strip() if k in h0 and h0[k] < len(r) else "")
+            role_order = {"before": 0, "after": 1, "cap": 2}
+            for row in sh0[1:]:
+                sid = g0(row, "Final_Sample_ID") or g0(row, "Original_Dissection_Sample_ID")
+                rel_tif = _strip_mapped_prefix(g0(row, "Exported_TIFF_Path"))
+                if not sid or not rel_tif:
+                    continue
+                role = (g0(row, "Image_Role") or "lmd").lower()
+                captures_by_sample.setdefault(sid, []).append(
+                    {
+                        "role": role,
+                        "role_rank": role_order.get(role, 3),
+                        "rel_path": rel_tif,
+                        "timestamp": g0(row, "Capture_Timestamp"),
+                        "magnification": g0(row, "Magnification"),
+                        "element_name": g0(row, "LIF_Element_Name"),
+                    }
+                )
+
+        if len(sheets) >= 2 and sheets[1]:
+            sh1 = sheets[1]
+            h1 = {str(col).strip(): idx for idx, col in enumerate(sh1[0])}
+            g1 = lambda r, k: (str(r[h1[k]]).strip() if k in h1 and h1[k] < len(r) else "")
+            # Process project-mapped rows first so unprepped tubes from the same block merge onto the known block
+            ordered_rows = sorted(sh1[1:], key=lambda r: 0 if g1(r, "Freedom_Project") else 1)
+            for row in ordered_rows:
+                sid = g1(row, "Final_Sample_ID") or g1(row, "Original_Dissection_Sample_ID")
+                if not sid:
+                    continue
+                pcode = g1(row, "Freedom_Project")
+                pslug, pname = _resolve_project_code(pcode, db_projects)
+                bid = g1(row, "Freedom_Sample_Block") or g1(row, "Sample_Source") or "Unassigned"
+                exp_folder = _strip_mapped_prefix(g1(row, "Exported_Folder_Path"))
+                folder_short = exp_folder.split("/")[0] if "/" in exp_folder else ""
+
+                brec = None
+                if pslug == "UNMAPPED":
+                    for tok in ([folder_short.lower(), folder_short.lower().replace("_", "").replace("-", "")] if folder_short else []) + _block_tokens(bid):
+                        cands = tok_to_known_bkeys.get(tok, [])
+                        if len(cands) == 1:
+                            brec = blocks_meta[cands[0]]
+                            pslug = brec["project_slug"]
+                            break
+                if brec is None:
+                    brec = _ensure_block(pslug, pname, bid, folder_short)
+
+                comp = _normalize_dissection_compartment(g1(row, "Target_Section"), pslug)
+                if comp and comp not in brec["compartments"]:
+                    brec["compartments"].append(comp)
+                if sid not in brec["sample_ids"]:
+                    brec["sample_ids"].append(sid)
+
+                caps = sorted(captures_by_sample.get(sid, []), key=lambda c: (c["role_rank"], c["rel_path"]))
+                try:
+                    area_val = round(float(g1(row, "Total_Fragment_Area_um2")), 1)
+                except Exception:
+                    area_val = None
+
+                strip_idx = g1(row, "Strip_Index")
+                tube_ord = g1(row, "Tube_Order")
+                tube_num = g1(row, "Tube_Number")
+                strip_lbl = f"Strip {strip_idx} · {tube_ord}{tube_num}".strip(" ·") if (strip_idx or tube_ord or tube_num) else ""
+
+                tubes_by_block.setdefault(brec["block_key"], []).append(
+                    {
+                        "sample_id": sid,
+                        "original_sample_id": g1(row, "Original_Dissection_Sample_ID"),
+                        "renamed_library_id": g1(row, "NP_AP_LCM_Renamed_ID") or g1(row, "CPB_Library_ID") or g1(row, "IP_Anonymized_Library_ID"),
+                        "freedom_stt": g1(row, "Freedom_STT"),
+                        "batch_date": g1(row, "Batch_Date"),
+                        "prep_date": g1(row, "Freedom_Prep_Date"),
+                        "compartment": comp,
+                        "target_section": g1(row, "Target_Section"),
+                        "strip_tube": strip_lbl,
+                        "excel_area_um2": area_val,
+                        "mapping_status": g1(row, "Freedom_Mapping_Status") or g1(row, "Mapping_Status"),
+                        "exported_folder": exp_folder,
+                        "remark": g1(row, "Excel_Remark"),
+                        "captures": caps,
+                    }
+                )
+
+    # 4. Bind GeoJSON files to matched blocks (or create blocks if GeoJSON-only)
+    bound_stems: set[str] = set()
+    for bkey, brec in list(blocks_meta.items()):
+        cands = [str(brec["short_id"]).lower(), *_block_tokens(brec["block_id"])]
+        gfp = next((geojson_by_stem[c] for c in cands if c in geojson_by_stem), None)
+        if gfp is not None:
+            stem_k = _slide_stem(gfp.name).lower()
+            bound_stems.add(stem_k)
+            brec["geojson_path"] = str(gfp)
+            gsum = _parse_geojson_summary_fast(gfp, brec["project_slug"])
+            brec["polygon_count"] = gsum["polygon_count"]
+            brec["review_count"] = gsum["review_count"]
+            for s in gsum["sample_ids"]:
+                if s not in brec["sample_ids"]:
+                    brec["sample_ids"].append(s)
+            for c in gsum["compartments"]:
+                if c not in brec["compartments"]:
+                    brec["compartments"].append(c)
+
+    for stem_k, gfp in geojson_by_stem.items():
+        if stem_k in bound_stems:
+            continue
+        hit_any = wsi_by_tok_any.get(stem_k)
+        pslug = hit_any[0] if hit_any else ("Nasal_Polyp" if "Nasal_Polyp" in db_projects else next(iter(db_projects), "UNMAPPED"))
+        pname = db_projects.get(pslug, pslug.replace("_", " "))
+        gsum = _parse_geojson_summary_fast(gfp, pslug)
+        bid = gsum["block_id"] or stem_k.upper()
+        brec = _ensure_block(pslug, pname, bid, stem_k)
+        brec["geojson_path"] = str(gfp)
+        brec["polygon_count"] = gsum["polygon_count"]
+        brec["review_count"] = gsum["review_count"]
+        for s in gsum["sample_ids"]:
+            if s not in brec["sample_ids"]:
+                brec["sample_ids"].append(s)
+        for c in gsum["compartments"]:
+            if c not in brec["compartments"]:
+                brec["compartments"].append(c)
+
+    qc_dir = Path(cfg["qc_overlays_dir"]) if cfg["qc_overlays_dir"] else None
+
+    public_blocks: list[dict[str, Any]] = []
+    project_counts_map: dict[str, dict[str, Any]] = {}
+    total_tubes = 0
+    total_polygons = 0
+    total_images = 0
+    wsi_overlaid_blocks = 0
+    review_blocks = 0
+    review_polygons = 0
+
+    for bkey in sorted(blocks_meta.keys(), key=lambda k: (0 if blocks_meta[k]["project_slug"] != "UNMAPPED" else 1, blocks_meta[k]["project_name"], db.natural_sort_key(blocks_meta[k]["block_id"]))):
+        brec = blocks_meta[bkey]
+        btubes = tubes_by_block.get(bkey, [])
+        img_cnt = sum(len(t["captures"]) for t in btubes)
+        has_wsi = brec["wsi_slide"] is not None
+        has_geo = bool(brec["geojson_path"] and brec["polygon_count"] > 0)
+        if not has_wsi and not has_geo and not btubes:
+            continue
+
+        if has_wsi and has_geo:
+            wsi_overlaid_blocks += 1
+        if brec["review_count"] > 0:
+            review_blocks += 1
+            review_polygons += brec["review_count"]
+
+        total_tubes += len(btubes)
+        total_polygons += brec["polygon_count"]
+        total_images += img_cnt
+
+        ps = brec["project_slug"]
+        pentry = project_counts_map.setdefault(
+            ps,
+            {"project_slug": ps, "project_name": brec["project_name"], "blocks": 0, "tubes": 0, "wsi_overlaid": 0},
+        )
+        pentry["blocks"] += 1
+        pentry["tubes"] += len(btubes)
+        if has_wsi and has_geo:
+            pentry["wsi_overlaid"] += 1
+
+        has_qc_ov = bool(qc_dir and (qc_dir / "slides" / f"{brec['short_id']}_overview.jpg").is_file())
+        public_blocks.append(
+            {
+                "block_key": bkey,
+                "project_slug": ps,
+                "project_name": brec["project_name"],
+                "block_id": brec["block_id"],
+                "short_id": brec["short_id"],
+                "has_wsi": has_wsi,
+                "wsi_slide_id": brec["wsi_slide"]["slide_id"] if has_wsi else "",
+                "has_geojson": has_geo,
+                "polygon_count": brec["polygon_count"],
+                "review_count": brec["review_count"],
+                "tube_count": len(btubes),
+                "image_count": img_cnt,
+                "has_qc_overview": has_qc_ov,
+                "compartments": brec["compartments"],
+                "sample_ids": brec["sample_ids"],
+            }
+        )
+
+    out = {
+        "engine": get_engine_status(),
+        "config": cfg,
+        "summary": {
+            "total_blocks": len(public_blocks),
+            "wsi_overlaid_blocks": wsi_overlaid_blocks,
+            "total_tubes": total_tubes,
+            "total_polygons": total_polygons,
+            "total_mapped_images": total_images,
+            "review_blocks": review_blocks,
+            "review_polygons": review_polygons,
+        },
+        "projects": list(project_counts_map.values()),
+        "blocks": public_blocks,
+        "_blocks_meta": blocks_meta,
+        "_tubes_by_block": tubes_by_block,
+        "_wsi_slides_by_id": dissect_slides_by_id,
+        "_wsi_overlays_by_id": dissect_overlays_by_id,
+    }
+    with _DISSECT_LOCK:
+        _DISSECT_CACHE[cache_key] = (now_t, out)
+    return out
+
+
+def get_dissection_overview(refresh: bool = False) -> dict[str, Any]:
+    if refresh:
+        invalidate_dissection_cache()
+    idx = build_dissection_workspace_index(force=refresh)
+    return {k: v for k, v in idx.items() if not k.startswith("_")}
+
+
+def _dissection_geojson_path_for_block(cfg: dict[str, Any], brec: dict[str, Any]) -> Path:
+    if brec.get("geojson_path"):
+        gp = Path(brec["geojson_path"])
+        _assert_safe_histo_path(gp, allow_missing_leaf=True)
+        return gp
+    gdir = Path(cfg["geojson_dir"])
+    _assert_safe_histo_path(gdir, allow_missing_leaf=True)
+    stem = str(brec.get("short_id") or brec["block_id"]).strip()
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem) or "slide"
+    return gdir / f"{safe_stem}.geojson"
+
+
+def get_dissection_block_detail(block_key: str) -> dict[str, Any]:
+    idx = build_dissection_workspace_index()
+    brec = idx["_blocks_meta"].get(block_key)
+    if not brec:
+        idx = build_dissection_workspace_index(force=True)
+        brec = idx["_blocks_meta"].get(block_key)
+    if not brec:
+        raise KeyError(f"Dissection block not found: {block_key}")
+
+    cfg = idx["config"]
+    pslug = brec["project_slug"]
+    short_id = str(brec["short_id"])
+    wsi_slide = brec["wsi_slide"]
+    wsi_info = get_slide_info("__DISSECT__", wsi_slide["slide_id"]) if wsi_slide else None
+    mpp_x = float(wsi_info["mpp_x"]) if (wsi_info and wsi_info.get("mpp_x")) else None
+    mpp_y = float(wsi_info["mpp_y"]) if (wsi_info and wsi_info.get("mpp_y")) else mpp_x
+    sx, sy = 0.0, 0.0
+    if wsi_slide:
+        try:
+            src_obj = _SOURCES.get(wsi_slide["path"])
+            sx, sy = [float(v) for v in getattr(src_obj, "offset", (0, 0))]
+        except Exception:
+            sx, sy = 0.0, 0.0
+
+    compartments = (
+        get_project_annotation_compartments(pslug)
+        if pslug != "UNMAPPED"
+        else [{"name": "EPITHELIAL", "color": "#3b82f6"}, {"name": "STROMAL", "color": "#10b981"}, {"name": "ROI", "color": "#eab308"}]
+    )
+    comp_map = {c["name"].upper(): c["color"] for c in compartments}
+
+    qc_dir = Path(cfg["qc_overlays_dir"]) if cfg["qc_overlays_dir"] else None
+    mapped_root = Path(cfg["mapped_images_dir"]) if cfg["mapped_images_dir"] else None
+    backup_dir = Path(cfg["backup_geojson_dir"]) if cfg["backup_geojson_dir"] else None
+
+    qc_overview_url = ""
+    if qc_dir and (qc_dir / "slides" / f"{short_id}_overview.jpg").is_file():
+        qc_overview_url = f"/api/dissection/media/qc/slides/{short_id}_overview.jpg"
+
+    ann_path = _dissection_geojson_path_for_block(cfg, brec)
+    has_pipeline_backup = bool(backup_dir and (backup_dir / ann_path.name).is_file())
+
+    annotations: list[dict[str, Any]] = []
+    if ann_path.is_file():
+        doc = _loads_json(ann_path.read_bytes())
+        for i_f, f in enumerate(_iter_geojson_features(doc), start=1):
+            g = f.get("geometry")
+            if not isinstance(g, dict):
+                continue
+            gt = g.get("type")
+            if gt == "Polygon":
+                raw_polys = [g.get("coordinates") or []]
+            elif gt == "MultiPolygon":
+                raw_polys = g.get("coordinates") or []
+            else:
+                continue
+            polys = _clean_roi_polys(raw_polys, sx, sy, sign=-1.0)
+            if not polys:
+                continue
+            p = f.get("properties") if isinstance(f.get("properties"), dict) else {}
+            meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
+            meas = p.get("measurements") if isinstance(p.get("measurements"), dict) else {}
+            cls_name, rgb, _ = _describe_feature(p)
+            comp = _normalize_dissection_compartment(cls_name or str(meta.get("resolved_compartment") or ""), pslug)
+            if comp.upper() not in comp_map:
+                c_hex = _rgb_to_hex(rgb) if rgb else _compartment_hex(comp, len(compartments))
+                compartments.append({"name": comp, "color": c_hex})
+                comp_map[comp.upper()] = c_hex
+            color_hex = comp_map[comp.upper()]
+
+            feat_id = str(f.get("id") or f"roi-{i_f}")
+            sample_id = str(meta.get("sample_id") or (feat_id.split("__")[0] if "__" in feat_id else "")).strip()
+            raw_name = str(p.get("name") or "").strip() or sample_id or f"{comp} #{i_f}"
+            tier = str(meta.get("confidence_tier") or ("REVIEW_PRIORITY" if "[REVIEW]" in raw_name.upper() else "MANUAL")).strip().upper()
+            rflags = meta.get("review_flags") if isinstance(meta.get("review_flags"), list) else []
+
+            area_px2 = _polygon_area_px2(polys)
+            if mpp_x and mpp_y:
+                area_um2 = round(area_px2 * mpp_x * mpp_y, 1)
+            elif meas.get("area_wsi_um2") is not None:
+                area_um2 = round(float(meas["area_wsi_um2"]), 1)
+            elif meas.get("area_um2") is not None:
+                area_um2 = round(float(meas["area_um2"]), 1)
+            else:
+                area_um2 = None
+
+            area_lmd = meas.get("area_lmd_um2") or meta.get("excel_total_area_um2")
+            area_lmd_um2 = round(float(area_lmd), 1) if area_lmd is not None else None
+
+            qc_det = ""
+            if qc_dir and sample_id and (qc_dir / "regions" / f"{short_id}__{sample_id}_detail.jpg").is_file():
+                qc_det = f"/api/dissection/media/qc/regions/{short_id}__{sample_id}_detail.jpg"
+
+            annotations.append(
+                {
+                    "id": feat_id,
+                    "name": raw_name,
+                    "compartment": comp,
+                    "color": color_hex,
+                    "polys": polys,
+                    "area_px2": area_px2,
+                    "area_um2": area_um2,
+                    "area_lmd_um2": area_lmd_um2,
+                    "sample_id": sample_id,
+                    "freedom_stt": str(meta.get("freedom_stt") or ""),
+                    "batch_date": str(meta.get("batch_date") or ""),
+                    "confidence_tier": tier,
+                    "review_flags": [str(x) for x in rflags if x],
+                    "qc_detail_url": qc_det,
+                }
+            )
+
+    # Build enriched tubes list with resolved browser JPEG URLs for Before / After / Cap .tiffs
+    raw_tubes = idx["_tubes_by_block"].get(block_key, [])
+    tubes_out: list[dict[str, Any]] = []
+    seen_tube_sids: set[str] = set()
+
+    def _build_capture_entries(caps_raw: list[dict[str, Any]], exp_folder: str, sid: str) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        seen_rels: set[str] = set()
+        role_counts: dict[str, int] = {}
+        role_titles = {"before": "Before", "after": "After", "cap": "Cap"}
+
+        for c in caps_raw:
+            rel = _strip_mapped_prefix(c["rel_path"])
+            if not rel or rel in seen_rels:
+                continue
+            seen_rels.add(rel)
+            role = c.get("role") or "lmd"
+            role_counts[role] = role_counts.get(role, 0) + 1
+            enc_rel = "/".join(re.sub(r"^/+", "", pt) for pt in rel.split("/"))
+            entries.append(
+                {
+                    "role": role,
+                    "label": f"{role_titles.get(role, role.upper())}" + (f" #{role_counts[role]}" if role_counts[role] > 1 else ""),
+                    "rel_path": rel,
+                    "url": f"/api/dissection/media/mapped/{enc_rel}?max_dim=1400",
+                    "full_url": f"/api/dissection/media/mapped/{enc_rel}?max_dim=3000",
+                    "timestamp": c.get("timestamp", ""),
+                    "magnification": c.get("magnification", ""),
+                }
+            )
+
+        # Fallback directory check if Mapped_Images/<short_id>/<sample_id> has files on disk not listed in sheet
+        if not entries and mapped_root and mapped_root.is_dir():
+            cand_dirs = []
+            if exp_folder:
+                cand_dirs.append(mapped_root / exp_folder)
+            if sid:
+                cand_dirs.append(mapped_root / short_id / sid)
+            for cdir in cand_dirs:
+                if cdir.is_dir():
+                    for fn in sorted(os.listdir(cdir)):
+                        if os.path.splitext(fn)[1].lower() not in FLAT_IMG_EXTS:
+                            continue
+                        rel = (cdir / fn).relative_to(mapped_root).as_posix()
+                        if rel in seen_rels:
+                            continue
+                        seen_rels.add(rel)
+                        low = fn.lower()
+                        role = "before" if "before" in low or "_pre" in low else ("after" if "after" in low or "_cut" in low else ("cap" if "cap" in low or "wol" in low else "lmd"))
+                        role_counts[role] = role_counts.get(role, 0) + 1
+                        entries.append(
+                            {
+                                "role": role,
+                                "label": f"{role_titles.get(role, 'LMD')}" + (f" #{role_counts[role]}" if role_counts[role] > 1 else ""),
+                                "rel_path": rel,
+                                "url": f"/api/dissection/media/mapped/{rel}?max_dim=1400",
+                                "full_url": f"/api/dissection/media/mapped/{rel}?max_dim=3000",
+                                "timestamp": "",
+                                "magnification": "",
+                            }
+                        )
+                    break
+        return entries
+
+    for t in raw_tubes:
+        sid = t["sample_id"]
+        seen_tube_sids.add(sid)
+        qc_det = ""
+        if qc_dir and (qc_dir / "regions" / f"{short_id}__{sid}_detail.jpg").is_file():
+            qc_det = f"/api/dissection/media/qc/regions/{short_id}__{sid}_detail.jpg"
+        caps_out = _build_capture_entries(t["captures"], t.get("exported_folder", ""), sid)
+        linked_anns = [a for a in annotations if a["sample_id"] == sid]
+        tier = linked_anns[0]["confidence_tier"] if linked_anns else ("MAPPED" if caps_out else "UNMAPPED")
+        tubes_out.append(
+            {
+                **{k: v for k, v in t.items() if k != "captures"},
+                "polygon_count": len(linked_anns),
+                "confidence_tier": tier,
+                "qc_detail_url": qc_det,
+                "captures": caps_out,
+            }
+        )
+
+    # Also surface any sample_id present in GeoJSON annotations that wasn't in Region_Summary
+    for a in annotations:
+        sid = a["sample_id"]
+        if not sid or sid in seen_tube_sids:
+            continue
+        seen_tube_sids.add(sid)
+        caps_out = _build_capture_entries([], "", sid)
+        tubes_out.append(
+            {
+                "sample_id": sid,
+                "original_sample_id": sid,
+                "renamed_library_id": "",
+                "freedom_stt": a["freedom_stt"],
+                "batch_date": a["batch_date"],
+                "prep_date": "",
+                "compartment": a["compartment"],
+                "target_section": a["compartment"],
+                "strip_tube": "",
+                "excel_area_um2": a["area_lmd_um2"],
+                "mapping_status": "GEOJSON_REGISTERED",
+                "exported_folder": "",
+                "remark": "",
+                "polygon_count": sum(1 for x in annotations if x["sample_id"] == sid),
+                "confidence_tier": a["confidence_tier"],
+                "qc_detail_url": a["qc_detail_url"],
+                "captures": caps_out,
+            }
+        )
+
+    public_block = next((b for b in idx["blocks"] if b["block_key"] == block_key), None) or {
+        "block_key": block_key,
+        "project_slug": pslug,
+        "project_name": brec["project_name"],
+        "block_id": brec["block_id"],
+        "short_id": short_id,
+        "has_wsi": bool(wsi_slide),
+        "wsi_slide_id": wsi_slide["slide_id"] if wsi_slide else "",
+    }
+
+    return {
+        "block": public_block,
+        "wsi_info": wsi_info,
+        "qc_overview_url": qc_overview_url,
+        "has_pipeline_backup": has_pipeline_backup,
+        "geojson_file": ann_path.name,
+        "compartments": compartments,
+        "annotations": annotations,
+        "tubes": tubes_out,
+    }
+
+
+def save_dissection_block_annotations(
+    block_key: str,
+    items: list[dict[str, Any]] | None = None,
+    action: str = "",
+) -> dict[str, Any]:
+    idx = build_dissection_workspace_index()
+    brec = idx["_blocks_meta"].get(block_key)
+    if not brec:
+        idx = build_dissection_workspace_index(force=True)
+        brec = idx["_blocks_meta"].get(block_key)
+    if not brec:
+        raise KeyError(f"Dissection block not found: {block_key}")
+
+    cfg = idx["config"]
+    ann_path = _dissection_geojson_path_for_block(cfg, brec)
+    backup_dir = Path(cfg["backup_geojson_dir"]) if cfg["backup_geojson_dir"] else None
+
+    if action == "restore_pipeline_backup":
+        if not backup_dir or not (backup_dir / ann_path.name).is_file():
+            raise FileNotFoundError(f"No pipeline backup found for {ann_path.name}")
+        src_bak = backup_dir / ann_path.name
+        _assert_safe_histo_path(src_bak)
+        with _ANNOT_SAVE_LOCK:
+            ann_path.parent.mkdir(parents=True, exist_ok=True)
+            if ann_path.is_file():
+                bak_dir = ann_path.parent / ".peek" / "backups"
+                bak_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ann_path, bak_dir / f"{ann_path.name}.{int(time.time())}.pre-restore.bak")
+            shutil.copy2(src_bak, ann_path)
+        invalidate_dissection_cache()
+        return get_dissection_block_detail(block_key)
+
+    if not isinstance(items, list):
+        raise ValueError("Payload must include an 'items' list")
+
+    pslug = brec["project_slug"]
+    wsi_slide = brec["wsi_slide"]
+    mpp_x = None
+    mpp_y = None
+    sx, sy = 0.0, 0.0
+    if wsi_slide:
+        try:
+            src_obj = _SOURCES.get(wsi_slide["path"])
+            mpp_x = float(src_obj.props["mpp_x"]) if src_obj.props.get("mpp_x") else None
+            mpp_y = float(src_obj.props["mpp_y"]) if src_obj.props.get("mpp_y") else mpp_x
+            sx, sy = [float(v) for v in getattr(src_obj, "offset", (0, 0))]
+        except Exception:
+            pass
+
+    compartments = (
+        get_project_annotation_compartments(pslug)
+        if pslug != "UNMAPPED"
+        else [{"name": "EPITHELIAL", "color": "#3b82f6"}, {"name": "STROMAL", "color": "#10b981"}, {"name": "ROI", "color": "#eab308"}]
+    )
+    comp_map = {c["name"].upper(): c["color"] for c in compartments}
+
+    with _ANNOT_SAVE_LOCK:
+        ann_path.parent.mkdir(parents=True, exist_ok=True)
+        kept_non_poly: list[dict[str, Any]] = []
+        prev_props_by_id: dict[str, dict[str, Any]] = {}
+        if ann_path.is_file():
+            try:
+                old_doc = _loads_json(ann_path.read_bytes())
+            except Exception as exc:
+                raise ValueError(f"Existing dissection GeoJSON is unreadable: {exc}") from exc
+            for f in _iter_geojson_features(old_doc):
+                gt = (f.get("geometry") or {}).get("type")
+                if gt not in ("Polygon", "MultiPolygon"):
+                    kept_non_poly.append(f if "type" in f else {"type": "Feature", "properties": {}, **f})
+                elif f.get("id") is not None and isinstance(f.get("properties"), dict):
+                    prev_props_by_id[str(f.get("id"))] = dict(f["properties"])
+            ap_str = str(ann_path)
+            if ap_str not in _BACKED_UP_FILES:
+                bak_dir = ann_path.parent / ".peek" / "backups"
+                bak_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ann_path, bak_dir / f"{ann_path.name}.{int(time.time())}.bak")
+                _BACKED_UP_FILES.add(ap_str)
+
+        features: list[dict[str, Any]] = []
+        for idx_i, it in enumerate(items, start=1):
+            if not isinstance(it, dict):
+                continue
+            polys_local = _clean_roi_polys(it.get("polys") or [], 0.0, 0.0, sign=1.0)
+            if not polys_local:
+                continue
+            area_px2 = _polygon_area_px2(polys_local)
+            if area_px2 <= 0:
+                continue
+            polys_disk = _clean_roi_polys(polys_local, sx, sy, sign=1.0)
+            comp = _normalize_dissection_compartment(str(it.get("compartment") or compartments[0]["name"]), pslug)
+            raw_col = str(it.get("color") or comp_map.get(comp.upper()) or _compartment_hex(comp, idx_i))
+            rgb = _rgb_tuple(raw_col) or (59, 130, 246)
+            feat_id = str(it.get("id") or uuid.uuid4())
+            sample_id = str(it.get("sample_id") or "").strip()
+            tier = str(it.get("confidence_tier") or "MANUAL").strip().upper()
+            roi_name = str(it.get("name") or "").strip() or sample_id or f"{comp} #{idx_i}"
+            if tier == "VERIFIED":
+                roi_name = re.sub(r"\s*\[REVIEW\]\s*", " ", roi_name, flags=re.IGNORECASE).strip()
+
+            area_um2 = round(area_px2 * mpp_x * mpp_y, 1) if (mpp_x and mpp_y) else None
+            geom = (
+                {"type": "Polygon", "coordinates": polys_disk[0]}
+                if len(polys_disk) == 1
+                else {"type": "MultiPolygon", "coordinates": polys_disk}
+            )
+
+            props: dict[str, Any] = dict(prev_props_by_id.get(feat_id) or {})
+            props["objectType"] = "annotation"
+            props["name"] = roi_name
+            props["classification"] = {
+                "name": comp,
+                "color": [int(rgb[0]), int(rgb[1]), int(rgb[2])],
+            }
+            prev_meas = dict(props.get("measurements")) if isinstance(props.get("measurements"), dict) else {}
+            if area_um2 is not None:
+                prev_meas["area_wsi_um2"] = area_um2
+                prev_meas["area_um2"] = area_um2
+            if prev_meas:
+                props["measurements"] = prev_meas
+
+            prev_meta = dict(props.get("metadata")) if isinstance(props.get("metadata"), dict) else {}
+            prev_meta["block_id"] = brec["block_id"]
+            if sample_id:
+                prev_meta["sample_id"] = sample_id
+            prev_meta["resolved_compartment"] = comp
+            prev_meta["confidence_tier"] = tier
+            if tier in ("VERIFIED", "MANUAL"):
+                prev_meta["review_flags"] = []
+            props["metadata"] = prev_meta
+
+            features.append(
+                {
+                    "type": "Feature",
+                    "id": feat_id,
+                    "geometry": geom,
+                    "properties": props,
+                }
+            )
+
+        features.extend(kept_non_poly)
+        doc_out = {"type": "FeatureCollection", "features": features}
+        tmp_path = ann_path.with_suffix(f".geojson.{os.getpid()}.tmp")
+        tmp_path.write_text(json.dumps(doc_out, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, ann_path)
+
+    brec["geojson_path"] = str(ann_path)
+    invalidate_dissection_cache()
+    return get_dissection_block_detail(block_key)
+
+
+def _resolve_subpath_strict(base_dir_str: str, rel_path: str) -> Path:
+    if not base_dir_str:
+        raise FileNotFoundError("Media folder is not configured")
+    base = _assert_safe_histo_path(Path(base_dir_str))
+    clean_rel = _strip_mapped_prefix(rel_path)
+    target = (base / clean_rel).resolve(strict=False)
+    if target != base and base not in target.parents:
+        raise PermissionError("Path escapes configured media directory")
+    _assert_safe_histo_path(target)
+    if not target.is_file():
+        raise FileNotFoundError(f"Image not found: {clean_rel}")
+    return target
+
+
+def render_dissection_mapped_image_jpeg(rel_path: str, max_dim: int = 1500) -> bytes:
+    if Image is None:
+        raise RuntimeError("Pillow is required to decode LMD capture images")
+    cfg = get_dissection_workspace_config()
+    target = _resolve_subpath_strict(cfg["mapped_images_dir"], rel_path)
+    md = max(256, min(3600, int(max_dim or 1500)))
+    st = target.stat()
+    ck = (str(target), st.st_mtime_ns, md)
+    with _MAPPED_IMG_LOCK:
+        if ck in _MAPPED_IMG_CACHE:
+            _MAPPED_IMG_CACHE.move_to_end(ck)
+            return _MAPPED_IMG_CACHE[ck]
+
+    with Image.open(target) as im:
+        rgb = im.convert("RGB")
+        if max(rgb.width, rgb.height) > md:
+            rgb.thumbnail((md, md), Image.BILINEAR)
+        jpg = encode_jpeg(rgb, quality=85)
+
+    with _MAPPED_IMG_LOCK:
+        _MAPPED_IMG_CACHE[ck] = jpg
+        while len(_MAPPED_IMG_CACHE) > 192:
+            _MAPPED_IMG_CACHE.popitem(last=False)
+    return jpg
+
+
+def read_dissection_qc_image_bytes(rel_path: str) -> bytes:
+    cfg = get_dissection_workspace_config()
+    target = _resolve_subpath_strict(cfg["qc_overlays_dir"], rel_path)
+    return target.read_bytes()

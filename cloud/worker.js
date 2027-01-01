@@ -6,7 +6,7 @@ import { scryptSync, timingSafeEqual, randomBytes, createHash } from "node:crypt
 import { inflateRawSync } from "node:zlib";
 import { ASSETS } from "./assets.js";
 
-const APP_VERSION = "0.8.1";
+const APP_VERSION = "0.9.0";
 const SHELL_VERSION = 3;
 const SESSION_COOKIE = "focal_session";
 
@@ -1513,12 +1513,15 @@ export class FocalLiteStore {
         });
       }
 
-      // Hard Air-Gap for Projects on Cloud Lite
+      // Hard Air-Gap for Projects and Dissection WSI/LMD Workspace on Cloud Lite
       if (path === "/api/projects" && method === "GET") {
         return jsonResp([]);
       }
       if (path.startsWith("/api/projects")) {
         return jsonResp({ detail: "Projects are restricted to school VPN / campus network." }, 403);
+      }
+      if (path.startsWith("/api/dissection")) {
+        return jsonResp({ detail: "Dissection slide overlays are restricted to school VPN / campus network." }, 403);
       }
 
       // Briefing

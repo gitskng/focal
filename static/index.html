@@ -11,7 +11,7 @@
   <link rel="manifest" href="/static/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/static/styles.css?v=0.8.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.9.0" />
 </head>
 <body>
   <!-- Hidden SVG icon sprite (Peek-style crisp 1.7px stroke icons + soft duotone art) -->
@@ -182,6 +182,11 @@
           <span>RNA-Seq</span>
           <span class="nav-cnt" id="cnt-lcm"></span>
         </button>
+        <button class="nav-btn" data-nav="dissection">
+          <svg class="icon"><use href="#i-reticle" /></svg>
+          <span>Dissection</span>
+          <span class="nav-cnt" id="cnt-dissection"></span>
+        </button>
         <button class="nav-btn" data-nav="protocols">
           <svg class="icon"><use href="#i-book" /></svg>
           <span>Protocols</span>
@@ -295,6 +300,9 @@
         <button class="mob-tab" data-nav="lcm">
           <svg class="icon"><use href="#i-rnaseq" /></svg><span>RNA-Seq</span>
         </button>
+        <button class="mob-tab" data-nav="dissection">
+          <svg class="icon"><use href="#i-reticle" /></svg><span>Dissect</span>
+        </button>
         <button class="mob-tab" data-nav="protocols">
           <svg class="icon"><use href="#i-book" /></svg><span>SOPs</span>
         </button>
@@ -315,6 +323,6 @@
 
   <div id="dissect-pop" class="dissect-pop" hidden></div>
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=0.8.1"></script>
+  <script src="/static/app.js?v=0.9.0"></script>
 </body>
 </html>

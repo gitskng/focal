@@ -1006,3 +1006,125 @@ def test_wsi_histo_tiles_lmd_captures_overlays_and_roi_renaming(isolated_env, tm
     osd_rule = css_txt.split(".histo-osd-stage", 1)[1].split("}", 1)[0]
     assert "width: 100%" in osd_rule and "height: 100%" in osd_rule
     assert feat0["properties"]["measurements"]["area_um2"] == 1250.0
+
+
+def test_dissection_workspace_wsi_overlays_mapped_tiffs_and_review_editing(isolated_env):
+    import json
+    import numpy as np
+    import tifffile
+    from PIL import Image
+
+    client, projects_dir, tmp_path = isolated_env
+    np_dir = projects_dir / "Nasal_Polyp"
+    (np_dir / "3_histo_analysis" / "OME-TIFF").mkdir(parents=True, exist_ok=True)
+    (np_dir / "README.md").write_text("# Nasal Polyp\n", encoding="utf-8")
+
+    # Dissection_Mapping sibling folder matching Freedom layout
+    dm_dir = tmp_path / "Dissection_Mapping"
+    g_dir = dm_dir / "WSI_GeoJSON_Annotations" / "geojson"
+    bak_dir = dm_dir / "WSI_GeoJSON_Annotations" / "geojson_pipeline_backup"
+    qc_reg_dir = dm_dir / "WSI_GeoJSON_Annotations" / "qc_overlays" / "regions"
+    map_tube_dir = dm_dir / "Mapped_Images" / "0102" / "250001_01_02_IMMUNE_1"
+    for d in (g_dir, bak_dir, qc_reg_dir, map_tube_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Synthetic pyramidal OME-TIFF WSI
+    base = np.full((1024, 1024, 3), [200, 90, 150], dtype=np.uint8)
+    ome_xml = '<?xml version="1.0" encoding="UTF-8"?><OME><Image><Pixels PhysicalSizeX="0.25" PhysicalSizeXUnit="um" PhysicalSizeY="0.25" PhysicalSizeYUnit="um"/></Image></OME>'
+    with tifffile.TiffWriter(np_dir / "3_histo_analysis" / "OME-TIFF" / "0102.ome.tif", bigtiff=True) as tw:
+        tw.write(base, tile=(256, 256), compression="deflate", subifds=1, description=ome_xml)
+        tw.write(base[::2, ::2], tile=(256, 256), compression="deflate", subfiletype=1)
+
+    # Synthetic Before & Cap LMD .tiff images + Warped QC .jpg
+    Image.new("RGB", (320, 240), (140, 110, 180)).save(map_tube_dir / "250001_01_02_IMMUNE_1_before.tiff")
+    Image.new("RGB", (320, 240), (170, 160, 190)).save(map_tube_dir / "250001_01_02_IMMUNE_1_cap.tiff")
+    Image.new("RGB", (600, 220), (210, 190, 200)).save(qc_reg_dir / "0102__250001_01_02_IMMUNE_1_detail.jpg", format="JPEG")
+
+    # Pipeline registered GeoJSON with REVIEW_PRIORITY flag
+    reg_geo = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "250001_01_02_IMMUNE_1__1",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[100, 100], [300, 100], [300, 200], [100, 200], [100, 100]]],
+                },
+                "properties": {
+                    "objectType": "annotation",
+                    "name": "250001_01_02_IMMUNE_1 [REVIEW]",
+                    "classification": {"name": "LCM_Immune", "color": [229, 57, 53]},
+                    "measurements": {"area_wsi_um2": 1250.0, "area_lmd_um2": 1260.0},
+                    "metadata": {
+                        "sample_id": "250001_01_02_IMMUNE_1",
+                        "freedom_stt": "250001",
+                        "block_id": "9900001_02",
+                        "batch_date": "2025-04-17",
+                        "resolved_compartment": "LCM_Immune",
+                        "confidence_tier": "REVIEW_PRIORITY",
+                        "review_flags": ["weak_local_registration"],
+                    },
+                },
+            }
+        ],
+    }
+    (g_dir / "0102.geojson").write_text(json.dumps(reg_geo), encoding="utf-8")
+    (bak_dir / "0102.geojson").write_text(json.dumps(reg_geo), encoding="utf-8")
+
+    client.post(
+        "/api/auth/setup",
+        json={"username": "admin", "password": "password123", "projects_dir": str(projects_dir)},
+    )
+    client.post("/api/projects/sync")
+    client.post(
+        "/api/rnaseq/libraries",
+        json={
+            "project_slug": "Nasal_Polyp",
+            "sample_id": "250001_01_02_IMMUNE_1",
+            "block_id": "9900001_02",
+            "cohort": "NP",
+            "lib_type": "LCM",
+            "compartment": "STROMAL",
+            "status": "sequenced",
+            "in_analysis": True,
+        },
+    )
+
+    ov = client.get("/api/dissection/overview").json()
+    assert ov["summary"]["wsi_overlaid_blocks"] == 1
+    assert ov["summary"]["review_polygons"] == 1
+
+    bkey = "Nasal_Polyp::9900001_02"
+    det = client.get(f"/api/dissection/blocks/{bkey}").json()
+    assert det["wsi_info"] is not None
+    assert len(det["annotations"]) == 1
+    assert det["annotations"][0]["compartment"] == "STROMAL"
+    assert det["annotations"][0]["confidence_tier"] == "REVIEW_PRIORITY"
+    assert len(det["tubes"]) == 1
+    assert len(det["tubes"][0]["captures"]) == 2
+
+    # Mapped .tiff renders to browser JPEG
+    cap_url = det["tubes"][0]["captures"][0]["url"]
+    r_jpg = client.get(cap_url)
+    assert r_jpg.status_code == 200 and r_jpg.content[:2] == b"\xff\xd8"
+
+    # QC region detail .jpg serves cleanly
+    r_qc = client.get(det["annotations"][0]["qc_detail_url"])
+    assert r_qc.status_code == 200 and r_qc.content[:2] == b"\xff\xd8"
+
+    # Verify / redraw contour -> confidence_tier becomes VERIFIED and [REVIEW] is stripped
+    ann0 = dict(det["annotations"][0])
+    ann0["confidence_tier"] = "VERIFIED"
+    ann0["polys"] = [[[[120, 120], [320, 120], [320, 220], [120, 220], [120, 120]]]]
+    updated = client.put(f"/api/dissection/blocks/{bkey}/annotations", json={"items": [ann0]}).json()
+    assert updated["annotations"][0]["confidence_tier"] == "VERIFIED"
+    assert "[REVIEW]" not in updated["annotations"][0]["name"]
+    assert updated["annotations"][0]["sample_id"] == "250001_01_02_IMMUNE_1"
+
+    # Restore pipeline original backup
+    restored = client.put(
+        f"/api/dissection/blocks/{bkey}/annotations",
+        json={"action": "restore_pipeline_backup"},
+    ).json()
+    assert restored["annotations"][0]["confidence_tier"] == "REVIEW_PRIORITY"

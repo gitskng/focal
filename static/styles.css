@@ -2930,3 +2930,201 @@ button.comp-pill.selected {
   background: var(--paper);
   outline: none;
 }
+
+/* =========================================================
+   Dissection Workstation Tab (WSI Contours + Mapped LMD Captures)
+   ========================================================= */
+
+.container.dissect-wide {
+  max-width: 1840px;
+}
+
+.dissect-kpi-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dissect-workstation {
+  display: grid;
+  grid-template-columns: 238px minmax(440px, 1fr) 348px;
+  gap: 12px;
+  align-items: stretch;
+  height: clamp(500px, calc(100vh - 210px), 1020px);
+  min-height: 500px;
+}
+
+.dissect-workstation.is-fullscreen {
+  position: fixed;
+  inset: 10px;
+  z-index: 950;
+  height: auto;
+  min-height: 0;
+  background: var(--bg);
+  padding: 10px;
+  border-radius: 14px;
+  border: 1px solid var(--edge);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
+}
+
+@media (max-width: 1280px) {
+  .dissect-workstation {
+    grid-template-columns: 210px minmax(360px, 1fr) 310px;
+  }
+}
+
+@media (max-width: 1020px) {
+  .dissect-workstation {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+  }
+  .dissect-rail {
+    max-height: 220px;
+  }
+  .dissect-center-pane {
+    height: 520px;
+  }
+}
+
+.dissect-rail {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--edge);
+  border-radius: 13px;
+  background: var(--paper);
+  overflow: hidden;
+  min-height: 0;
+}
+
+.dissect-rail-hdr {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--sidebar);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mute);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.dissect-rail-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dissect-blk-btn {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+  width: 100%;
+}
+
+.dissect-blk-btn:hover {
+  background: var(--hover);
+}
+
+.dissect-blk-btn.active {
+  background: var(--tint);
+  border-color: var(--primary);
+}
+
+.dissect-center-pane {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--edge);
+  border-radius: 13px;
+  background: var(--paper);
+  overflow: hidden;
+  min-width: 0;
+  min-height: 0;
+}
+
+.dissect-right-pane {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--edge);
+  border-radius: 13px;
+  background: var(--paper);
+  overflow-y: auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px;
+  gap: 11px;
+  font-size: 12px;
+}
+
+.dissect-media-box {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #141417;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.dissect-media-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+}
+
+.dissect-media-img-wrap {
+  position: relative;
+  min-height: 185px;
+  max-height: 250px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #141417;
+  cursor: zoom-in;
+}
+
+.dissect-media-img-wrap img {
+  max-width: 100%;
+  max-height: 246px;
+  object-fit: contain;
+  display: block;
+}
+
+.dissect-tier-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.dissect-tier-badge.tier-high,
+.dissect-tier-badge.tier-verified {
+  background: var(--green-tint);
+  color: var(--green);
+}
+
+.dissect-tier-badge.tier-medium,
+.dissect-tier-badge.tier-manual {
+  background: var(--tint);
+  color: var(--accent);
+}
+
+.dissect-tier-badge.tier-review_priority {
+  background: var(--amber-tint);
+  color: var(--amber);
+}
