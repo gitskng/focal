@@ -602,19 +602,20 @@ def build_project_histo_index(project_slug: str, force: bool = False) -> dict[st
                     continue
                 seen_ov_paths.add(fp_str)
                 raw_stem = fn[:-8] if low.endswith(".geojson") else fn[:-9]
-                # Match e.g. 0101_consensus -> slide stem 0101, label consensus
-                base_tok = raw_stem.split("_")[0].split("-")[0].lower()
-                suffix_lbl = raw_stem[len(base_tok) :].lstrip("_- ") or raw_stem
-                ov_entry = {
-                    "id": _make_overlay_id(project_slug, fp_str),
-                    "name": fn,
-                    "label": suffix_lbl,
-                    "path": fp_str,
-                    "size_kb": max(1, fp.stat().st_size // 1024),
-                }
-                overlay_files_by_stem.setdefault(raw_stem.lower(), []).append(ov_entry)
-                if base_tok != raw_stem.lower():
-                    overlay_files_by_stem.setdefault(base_tok, []).append(ov_entry)
+                raw_low = raw_stem.lower()
+                ov_id = _make_overlay_id(project_slug, fp_str)
+                ov_kb = max(1, fp.stat().st_size // 1024)
+                overlay_files_by_stem.setdefault(raw_low, []).append(
+                    {"id": ov_id, "name": fn, "label": raw_stem, "path": fp_str, "size_kb": ov_kb}
+                )
+                # Register every prefix split on '_' or '-' so compound stems (e.g. 01_07_consensus) match cleanly
+                for m_sep in re.finditer(r"[_-]", raw_stem):
+                    pfx = raw_stem[: m_sep.start()].lower()
+                    sfx = raw_stem[m_sep.end() :].lstrip("_- ") or raw_stem
+                    if pfx and pfx != raw_low:
+                        overlay_files_by_stem.setdefault(pfx, []).append(
+                            {"id": ov_id, "name": fn, "label": sfx, "path": fp_str, "size_kb": ov_kb}
+                        )
 
     # 2. Scan Whole-Slide H&E images in slide_dirs
     slides_by_id: dict[str, dict[str, Any]] = {}
@@ -669,19 +670,26 @@ def build_project_histo_index(project_slug: str, force: bool = False) -> dict[st
                 stem_compact = stem_low.replace("_", "").replace("-", "")
 
                 matched_bids: list[str] = []
-                for cand_key in (stem_low, stem_compact):
-                    for b in token_to_blocks.get(cand_key, []):
-                        if b not in matched_bids:
-                            matched_bids.append(b)
                 for b in inv_map.get(stem_low, []):
                     if b in patient_slides and b not in matched_bids:
                         matched_bids.append(b)
                 if not matched_bids:
+                    for b in block_ids:
+                        bl = b.lower()
+                        bc = bl.replace("_", "").replace("-", "")
+                        if bl == stem_low or bc == stem_compact:
+                            matched_bids.append(b)
+                if not matched_bids:
+                    for cand_key in (stem_low, stem_compact):
+                        cands = token_to_blocks.get(cand_key, [])
+                        if len(cands) == 1 and cands[0] not in matched_bids:
+                            matched_bids.append(cands[0])
+                if not matched_bids:
                     # Prefix token match e.g. 0107_HE_scan.svs -> 0107
                     lead = re.split(r"[-_ .]", stem_low)[0]
-                    for b in token_to_blocks.get(lead, []):
-                        if b not in matched_bids:
-                            matched_bids.append(b)
+                    cands = token_to_blocks.get(lead, [])
+                    if len(cands) == 1:
+                        matched_bids.append(cands[0])
 
                 if not matched_bids:
                     continue
@@ -766,6 +774,12 @@ def build_project_histo_index(project_slug: str, force: bool = False) -> dict[st
                 stage, nice_lbl = _classify_lmd_capture(fn, rel_parts)
                 sid = _make_slide_id(project_slug, "lmd", fp_str)
                 stem = _slide_stem(fn)
+                lmd_stem = f"{rel_parts[-1]}_{stem}"
+                lmd_ann_count = 0
+                if ann_dir:
+                    lmd_ann_file = ann_dir / f"{lmd_stem}__{sid[-6:]}.geojson"
+                    if lmd_ann_file.is_file():
+                        lmd_ann_count = _count_geojson_features_fast(lmd_ann_file)
                 rec = {
                     "slide_id": sid,
                     "kind": "lmd",
@@ -773,11 +787,11 @@ def build_project_histo_index(project_slug: str, force: bool = False) -> dict[st
                     "label": nice_lbl,
                     "short_label": nice_lbl,
                     "filename": fn,
-                    "stem": f"{rel_parts[-1]}_{stem}",
+                    "stem": lmd_stem,
                     "path": fp_str,
                     "size_mb": round(fp.stat().st_size / (1024 * 1024), 2),
                     "overlays": [],
-                    "annotation_count": 0,
+                    "annotation_count": lmd_ann_count,
                     "block_ids": matched_bids,
                 }
                 slides_by_id[sid] = rec
@@ -1092,7 +1106,8 @@ class TiffPyramidSource:
             fh = self.tif.filehandle
             fh.seek(offsets[tile_idx])
             raw = fh.read(counts[tile_idx])
-        decoded, _, _ = pg.decode(raw, tile_idx)
+        jpegtables = getattr(pg, "jpegtables", None)
+        decoded, _, _ = pg.decode(raw, tile_idx, jpegtables=jpegtables) if jpegtables is not None else pg.decode(raw, tile_idx)
         rgb = self._to_rgb_uint8(decoded)
         with self.lock:
             self.chunk_cache[key] = rgb
@@ -1419,11 +1434,15 @@ class OverlaySpatialIndex:
                 auto_c = PALETTE_RGB[(len(self.names) - 1) % len(PALETTE_RGB)] if name else (244, 63, 94)
                 self.colors.append(color or auto_c)
             units = list(_iter_geom_units(f.get("geometry")))
+            nuc_units = [u for u in _iter_geom_units(f.get("nucleusGeometry")) if u[0] == _AREA] if isinstance(f.get("nucleusGeometry"), dict) else []
             fidx = len(self.props)
             self.props.append((p, ot))
             is_det = ot in _DET_TYPES or len(units) > 50 or (not ot and nf > 500)
-            for kind, rings in units:
+            for idx_u, (kind, rings) in enumerate(units):
                 n = sum(_add_ring(r, fl) for r, fl in rings)
+                if idx_u == 0 and kind == _AREA and nuc_units:
+                    for _, nrings in nuc_units:
+                        n += sum(_add_ring(r, fl | _NUC) for r, fl in nrings)
                 if n:
                     unit_nr.append(n)
                     ufeat.append(fidx)
@@ -1583,7 +1602,7 @@ def render_overlay_tile_png(
     if w <= 0 or h <= 0:
         return empty_png()
 
-    ds = src.width / lw
+    ds = float(2 ** (src.max_level - level))
     sx, sy = getattr(src, "offset", (0, 0))
     S = 2
     k = S / ds
@@ -1681,6 +1700,20 @@ def _point_in_poly(pts: Any, x: float, y: float) -> bool:
     return bool(np.count_nonzero(c) & 1)
 
 
+def _point_seg_dist2(pts: Any, x: float, y: float) -> float:
+    if len(pts) == 0:
+        return float("inf")
+    if len(pts) == 1:
+        return float((pts[0, 0] - x) ** 2 + (pts[0, 1] - y) ** 2)
+    ax, ay = pts[:-1, 0], pts[:-1, 1]
+    bx, by = pts[1:, 0], pts[1:, 1]
+    dx, dy = bx - ax, by - ay
+    denom = np.where((dx * dx + dy * dy) == 0, 1.0, dx * dx + dy * dy)
+    t = np.clip(((x - ax) * dx + (y - ay) * dy) / denom, 0.0, 1.0)
+    px, py = ax + t * dx, ay + t * dy
+    return float(np.min((px - x) ** 2 + (py - y) ** 2))
+
+
 def hit_test_overlay(
     project_slug: str,
     slide_id: str,
@@ -1698,6 +1731,7 @@ def hit_test_overlay(
     src = _SOURCES.get(rec["path"])
     sx, sy = getattr(src, "offset", (0, 0))
     qx, qy = float(x) + sx, float(y) + sy
+    tol2 = float(tol) * float(tol)
 
     best: tuple[float, OverlaySpatialIndex, int, str] | None = None
     for oid in st["ids"]:
@@ -1714,16 +1748,40 @@ def hit_test_overlay(
             continue
         bb = d.bbox[cands]
         areas = (bb[:, 2] - bb[:, 0]) * (bb[:, 3] - bb[:, 1])
-        for u, ar in zip(cands[np.argsort(areas)[:250]].tolist(), np.sort(areas)[:250].tolist()):
+        order = np.argsort(areas)
+        for u, ar in zip(cands[order].tolist(), areas[order].tolist()):
+            kind = int(d.ukind[u])
             r0, r1 = int(d.uoff[u]), int(d.uoff[u + 1])
-            inside = False
-            for ri in range(r0, r1):
-                pts = d.xy[d.roff[ri] : d.roff[ri + 1]].astype(np.float64)
-                if len(pts) >= 3 and _point_in_poly(pts, qx, qy):
-                    inside = not inside
-            if inside:
-                if best is None or ar < best[0]:
-                    best = (float(ar), d, int(u), meta["label"])
+            matched = False
+            score = float(ar)
+            if kind == _POINT:
+                for ri in range(r0, r1):
+                    pts = d.xy[d.roff[ri] : d.roff[ri + 1]].astype(np.float64)
+                    d2 = _point_seg_dist2(pts, qx, qy)
+                    if d2 <= tol2:
+                        matched = True
+                        score = -1e9 + d2
+                        break
+            elif kind == _LINE:
+                for ri in range(r0, r1):
+                    pts = d.xy[d.roff[ri] : d.roff[ri + 1]].astype(np.float64)
+                    d2 = _point_seg_dist2(pts, qx, qy)
+                    if d2 <= tol2:
+                        matched = True
+                        score = -1e6 + d2
+                        break
+            else:
+                inside = False
+                for ri in range(r0, r1):
+                    if int(d.rflag[ri]) & _NUC:
+                        continue
+                    pts = d.xy[d.roff[ri] : d.roff[ri + 1]].astype(np.float64)
+                    if len(pts) >= 3 and _point_in_poly(pts, qx, qy):
+                        inside = not inside
+                matched = inside
+            if matched:
+                if best is None or score < best[0]:
+                    best = (score, d, int(u), meta["label"])
                 break
 
     if best is None:
@@ -1744,6 +1802,7 @@ def hit_test_overlay(
         rings_out.append(np.round(pts - np.float32((sx, sy)), 1).tolist())
     return {
         "overlay": ov_label,
+        "kind": int(d.ukind[u]),
         "class": d.names[int(d.ucls[u])] or "(Unclassified)",
         "color": _rgb_to_hex(d.colors[int(d.ucls[u])]),
         "name": str(p.get("name") or ""),
@@ -1841,6 +1900,8 @@ def _annotation_path_for_slide(project_slug: str, rec: dict[str, Any]) -> Path |
         return None
     ann_dir = Path(cfg["annotation_dir"])
     _assert_safe_histo_path(ann_dir, allow_missing_leaf=True)
+    if rec.get("kind") == "lmd":
+        return ann_dir / f"{rec['stem']}__{str(rec['slide_id'])[-6:]}.geojson"
     return ann_dir / f"{rec['stem']}.geojson"
 
 
@@ -1936,15 +1997,18 @@ def save_slide_annotations(project_slug: str, slide_id: str, items: list[dict[st
     with _ANNOT_SAVE_LOCK:
         ann_path.parent.mkdir(parents=True, exist_ok=True)
         kept_non_poly: list[dict[str, Any]] = []
+        prev_props_by_id: dict[str, dict[str, Any]] = {}
         if ann_path.is_file():
             try:
                 old_doc = _loads_json(ann_path.read_bytes())
-                for f in _iter_geojson_features(old_doc):
-                    gt = (f.get("geometry") or {}).get("type")
-                    if gt not in ("Polygon", "MultiPolygon"):
-                        kept_non_poly.append(f if "type" in f else {"type": "Feature", "properties": {}, **f})
-            except Exception:
-                kept_non_poly = []
+            except Exception as exc:
+                raise ValueError(f"Existing annotation GeoJSON is unreadable and will not be overwritten: {exc}") from exc
+            for f in _iter_geojson_features(old_doc):
+                gt = (f.get("geometry") or {}).get("type")
+                if gt not in ("Polygon", "MultiPolygon"):
+                    kept_non_poly.append(f if "type" in f else {"type": "Feature", "properties": {}, **f})
+                elif f.get("id") is not None and isinstance(f.get("properties"), dict):
+                    prev_props_by_id[str(f.get("id"))] = dict(f["properties"])
             ap_str = str(ann_path)
             if ap_str not in _BACKED_UP_FILES:
                 bak_dir = ann_path.parent / ".peek" / "backups"
@@ -1954,37 +2018,44 @@ def save_slide_annotations(project_slug: str, slide_id: str, items: list[dict[st
 
         features: list[dict[str, Any]] = []
         for idx, it in enumerate(items or [], start=1):
+            if not isinstance(it, dict):
+                continue
             polys_local = _clean_roi_polys(it.get("polys") or [], 0.0, 0.0, sign=1.0)
             if not polys_local:
+                continue
+            area_px2 = _polygon_area_px2(polys_local)
+            if area_px2 <= 0:
                 continue
             polys_disk = _clean_roi_polys(polys_local, float(sx), float(sy), sign=1.0)
             comp = str(it.get("compartment") or compartments[0]["name"]).strip() or compartments[0]["name"]
             raw_col = str(it.get("color") or comp_map.get(comp.upper()) or _compartment_hex(comp, idx))
             rgb = _rgb_tuple(raw_col) or (59, 130, 246)
             roi_name = str(it.get("name") or "").strip() or f"{comp} #{idx}"
-            area_px2 = _polygon_area_px2(polys_local)
             area_um2 = round(area_px2 * mpp_x * mpp_y, 1) if (mpp_x and mpp_y) else None
+            feat_id = str(it.get("id") or uuid.uuid4())
 
             geom = (
                 {"type": "Polygon", "coordinates": polys_disk[0]}
                 if len(polys_disk) == 1
                 else {"type": "MultiPolygon", "coordinates": polys_disk}
             )
-            props: dict[str, Any] = {
-                "objectType": "annotation",
-                "name": roi_name,
-                "classification": {
-                    "name": comp,
-                    "color": [int(rgb[0]), int(rgb[1]), int(rgb[2])],
-                },
+            props: dict[str, Any] = dict(prev_props_by_id.get(feat_id) or {})
+            props["objectType"] = "annotation"
+            props["name"] = roi_name
+            props["classification"] = {
+                "name": comp,
+                "color": [int(rgb[0]), int(rgb[1]), int(rgb[2])],
             }
+            prev_meas = props.get("measurements") if isinstance(props.get("measurements"), dict) else {}
             if area_um2 is not None:
-                props["measurements"] = {"area_um2": area_um2}
+                props["measurements"] = {**prev_meas, "area_um2": area_um2}
+            elif prev_meas:
+                props["measurements"] = prev_meas
 
             features.append(
                 {
                     "type": "Feature",
-                    "id": str(it.get("id") or uuid.uuid4()),
+                    "id": feat_id,
                     "geometry": geom,
                     "properties": props,
                 }

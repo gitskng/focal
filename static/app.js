@@ -196,8 +196,10 @@
     histo: {
       openBlockId: "",
       slideId: "",
+      loadingSlideId: "",
+      loadError: "",
       fullscreen: false,
-      sideOpen: true,
+      sideOpen: false,
       patientSlides: [],
       slideInfo: null,
       annotations: [],
@@ -366,6 +368,7 @@
   }
 
   function showAuthScreen(setupRequired) {
+    destroyHistoOsd(true);
     closeSheet();
     $("#shell").hidden = true;
     $("#auth-screen").hidden = false;
@@ -719,7 +722,13 @@
   function renderCanvas() {
     const canvas = $("#canvas");
     if (!state.briefing) return;
-    if (!(state.view === "projects" && state.subProject && (state.projectTab || "overview") === "lcm" && state.histo.openBlockId)) {
+    const isHistoSplitOpen = Boolean(
+      state.view === "projects" &&
+        state.subProject &&
+        (state.projectTab || "overview") === "lcm" &&
+        state.histo.openBlockId
+    );
+    if (!isHistoSplitOpen) {
       destroyHistoOsd(false);
     }
     const isProjectsGrid = state.view === "projects" && !state.subProject;
@@ -729,6 +738,7 @@
       (state.view === "projects" && state.subProject && (state.projectTab === "reports" || state.projectTab === "lcm")) ||
       (state.view === "protocols" && state.subProtocol?.format === "html");
     canvas.classList.toggle("wide", Boolean(isWide));
+    canvas.classList.toggle("histo-split-open", isHistoSplitOpen);
     canvas.classList.toggle("projects-fill", Boolean(isProjectsGrid));
 
     if (state.view === "today") renderToday(canvas);
@@ -4768,6 +4778,16 @@
       }
     });
 
+    // Global freehand ROI mouseup handler (registered once to avoid per-slide listener leaks)
+    window.addEventListener("mouseup", () => {
+      if (state.histo.isFreehandDrag) {
+        state.histo.isFreehandDrag = false;
+        if (state.histo.draftPts.length >= 3) {
+          finishHistoDraftPolygon();
+        }
+      }
+    });
+
     // Native macOS Focal.app WKWebView menu bridge
     window.addEventListener("message", (e) => {
       const t = e.data?.type;
@@ -4808,20 +4828,22 @@
   }
 
   /* =========================================================
-     PEEK-POWERED WHOLE-SLIDE H&E, LMD & GEOJSON VIEWER (v0.8.0)
+     PEEK-POWERED WHOLE-SLIDE H&E, LMD & GEOJSON VIEWER (v0.8.1)
      ========================================================= */
   let _osdLoadPromise = null;
   let osdViewer = null;
   let osdOverlayTiledImage = null;
   let _activeOsdSlideKey = "";
   let _histoLoadSeq = 0;
+  let _osdOverlayToken = 0;
+  let _histoHitSeq = 0;
 
   function ensureOpenSeadragon() {
     if (window.OpenSeadragon) return Promise.resolve(window.OpenSeadragon);
     if (_osdLoadPromise) return _osdLoadPromise;
     _osdLoadPromise = new Promise((resolve, reject) => {
       const s = document.createElement("script");
-      s.src = "/static/vendor/openseadragon.min.js?v=0.8.0";
+      s.src = "/static/vendor/openseadragon.min.js?v=0.8.1";
       s.onload = () =>
         window.OpenSeadragon ? resolve(window.OpenSeadragon) : reject(new Error("OpenSeadragon failed to initialize"));
       s.onerror = () => {
@@ -4833,7 +4855,13 @@
     return _osdLoadPromise;
   }
 
+  function _getOsdBaseItem() {
+    return osdViewer && osdViewer.world && osdViewer.world.getItemCount() > 0 ? osdViewer.world.getItemAt(0) : null;
+  }
+
   function destroyHistoOsd(resetOpen = false) {
+    ++_osdOverlayToken;
+    ++_histoHitSeq;
     if (osdViewer) {
       try {
         osdViewer.destroy();
@@ -4843,12 +4871,23 @@
     osdOverlayTiledImage = null;
     _activeOsdSlideKey = "";
     if (resetOpen) {
+      ++_histoLoadSeq;
       state.histo.openBlockId = "";
       state.histo.slideId = "";
+      state.histo.loadingSlideId = "";
+      state.histo.loadError = "";
+      state.histo.slideInfo = null;
+      state.histo.patientSlides = [];
+      state.histo.annotations = [];
       state.histo.fullscreen = false;
       state.histo.drawMode = false;
       state.histo.draftPts = [];
+      state.histo.cursorPt = null;
+      state.histo.isFreehandDrag = false;
+      state.histo.selectedRoiId = "";
       state.histo.hitFeature = null;
+      state.histo.activeOverlays = new Set();
+      state.histo.hiddenOverlayClasses = new Set();
     }
   }
 
@@ -4885,18 +4924,23 @@
 
   async function openHistoForPatient(proj, blockId, preferredSlideId = "") {
     const reqSeq = ++_histoLoadSeq;
-    const changingPatient = state.histo.openBlockId !== blockId;
     const wasClosed = !state.histo.openBlockId;
+    destroyHistoOsd(false);
     state.histo.openBlockId = blockId;
+    state.histo.slideId = "";
+    state.histo.loadingSlideId = "__patient__";
+    state.histo.loadError = "";
+    state.histo.slideInfo = null;
+    state.histo.patientSlides = [];
+    state.histo.annotations = [];
     state.histo.drawMode = false;
     state.histo.draftPts = [];
     state.histo.cursorPt = null;
+    state.histo.isFreehandDrag = false;
     state.histo.hitFeature = null;
     state.histo.selectedRoiId = "";
-    if (changingPatient) {
-      state.histo.activeOverlays = new Set();
-      state.histo.hiddenOverlayClasses = new Set();
-    }
+    state.histo.activeOverlays = new Set();
+    state.histo.hiddenOverlayClasses = new Set();
 
     if (wasClosed) {
       renderCanvas();
@@ -4907,6 +4951,12 @@
       document.querySelectorAll("[data-open-he]").forEach((btn) => {
         btn.classList.toggle("is-active", btn.dataset.openHe === blockId);
       });
+      const existingPane = document.querySelector("#histo-viewer-pane");
+      if (existingPane) {
+        existingPane.dataset.blockId = blockId;
+        existingPane.dataset.slideKey = "";
+        existingPane.innerHTML = `<div style="padding:28px;color:var(--mute);font-size:13px">Loading H&amp;E slide for <strong>${esc(blockId)}</strong>…</div>`;
+      }
     }
 
     const pane = document.querySelector("#histo-viewer-pane");
@@ -4916,7 +4966,7 @@
       const patData = await api(
         `/api/projects/${encodeURIComponent(proj.slug)}/histo/patients/${encodeURIComponent(blockId)}`
       );
-      if (reqSeq !== _histoLoadSeq) return;
+      if (reqSeq !== _histoLoadSeq || state.histo.openBlockId !== blockId || state.subProject !== proj.slug) return;
       state.histo.patientSlides = patData.slides || [];
       if (!state.histo.patientSlides.length) {
         toast(`No H&E or LMD slides matched for ${blockId}`);
@@ -4927,25 +4977,69 @@
         state.histo.patientSlides.find((s) => s.slide_id === preferredSlideId) || state.histo.patientSlides[0];
       await loadHistoSlideIntoPane(proj, blockId, targetSlide.slide_id, reqSeq);
     } catch (err) {
-      toast(err.message || "Unable to load patient slides");
+      if (reqSeq !== _histoLoadSeq) return;
+      state.histo.loadingSlideId = "";
+      state.histo.loadError = err.message || "Unable to load patient slides";
+      const errPane = document.querySelector("#histo-viewer-pane");
+      if (errPane) {
+        errPane.innerHTML = `<div style="padding:28px;font-size:13px"><strong class="danger-text">Unable to open H&amp;E slide</strong><div class="muted" style="margin-top:6px">${esc(state.histo.loadError)}</div></div>`;
+      }
     }
   }
 
   async function loadHistoSlideIntoPane(proj, blockId, slideId, reqSeq = ++_histoLoadSeq) {
-    state.histo.slideId = slideId;
+    destroyHistoOsd(false);
+    state.histo.slideId = "";
+    state.histo.loadingSlideId = slideId;
+    state.histo.loadError = "";
+    state.histo.slideInfo = null;
+    state.histo.annotations = [];
     state.histo.drawMode = false;
     state.histo.draftPts = [];
     state.histo.cursorPt = null;
+    state.histo.isFreehandDrag = false;
+    state.histo.selectedRoiId = "";
     state.histo.hitFeature = null;
     state.histo.activeOverlays = new Set();
     state.histo.hiddenOverlayClasses = new Set();
 
-    const [info, anns] = await Promise.all([
-      api(`/api/projects/${encodeURIComponent(proj.slug)}/histo/slides/${encodeURIComponent(slideId)}/info`),
-      api(`/api/projects/${encodeURIComponent(proj.slug)}/histo/slides/${encodeURIComponent(slideId)}/annotations`),
-    ]);
-    if (reqSeq !== _histoLoadSeq) return;
+    const loadingPane = document.querySelector("#histo-viewer-pane");
+    if (loadingPane) {
+      loadingPane.dataset.blockId = blockId;
+      loadingPane.dataset.slideKey = "";
+      loadingPane.innerHTML = `<div style="padding:28px;color:var(--mute);font-size:13px">Opening slide for <strong>${esc(blockId)}</strong>…</div>`;
+    }
 
+    let info;
+    let anns = { items: [], compartments: [] };
+    try {
+      const [infoRes, annRes] = await Promise.all([
+        api(`/api/projects/${encodeURIComponent(proj.slug)}/histo/slides/${encodeURIComponent(slideId)}/info`),
+        api(`/api/projects/${encodeURIComponent(proj.slug)}/histo/slides/${encodeURIComponent(slideId)}/annotations`).catch(
+          (annErr) => {
+            toast(`Annotations unavailable: ${annErr.message || "invalid GeoJSON"}`);
+            return { items: [], compartments: [], readOnlyError: true };
+          }
+        ),
+      ]);
+      info = infoRes;
+      anns = annRes || { items: [], compartments: [] };
+    } catch (err) {
+      if (reqSeq !== _histoLoadSeq) return;
+      state.histo.loadingSlideId = "";
+      state.histo.loadError = err.message || "Failed to load slide metadata";
+      const errPane = document.querySelector("#histo-viewer-pane");
+      if (errPane) {
+        errPane.innerHTML = `<div style="padding:28px;font-size:13px"><strong class="danger-text">Failed to load slide</strong><div class="muted" style="margin-top:6px">${esc(state.histo.loadError)}</div></div>`;
+      }
+      return;
+    }
+
+    if (reqSeq !== _histoLoadSeq || state.histo.openBlockId !== blockId || state.subProject !== proj.slug) return;
+
+    // Commit slideId, slideInfo, and annotations atomically so edits can never target the wrong slide
+    state.histo.loadingSlideId = "";
+    state.histo.slideId = slideId;
     state.histo.slideInfo = info;
     state.histo.compartments = anns.compartments?.length ? anns.compartments : info.compartments || [];
     if (!state.histo.activeComp || !state.histo.compartments.some((c) => c.name === state.histo.activeComp)) {
@@ -4955,7 +5049,7 @@
 
     const pane = document.querySelector("#histo-viewer-pane");
     const tableRoot = document.querySelector("#canvas");
-    const allBlocks = state.projectRnaSummary?.patients || [];
+    const allBlocks = state.projectRnaSummary?.patients || state.projectRnaSummary?.lcm_blocks || [];
     if (pane && tableRoot) {
       await mountHistoViewerPane(pane, proj, allBlocks, tableRoot);
     }
@@ -4999,46 +5093,93 @@
     redrawHistoSvgAndHud();
   }
 
-  async function persistHistoAnnotations(projSlug, slideId) {
-    const cleanPayload = state.histo.annotations.map(({ hidden, ...rest }) => rest);
-    const saved = await api(
-      `/api/projects/${encodeURIComponent(projSlug)}/histo/slides/${encodeURIComponent(slideId)}/annotations`,
-      { method: "PUT", body: { items: cleanPayload } }
-    );
-    const hiddenIds = new Set(state.histo.annotations.filter((x) => x.hidden).map((x) => x.id));
-    state.histo.compartments = saved.compartments || state.histo.compartments;
-    state.histo.annotations = (saved.items || []).map((it) => ({ ...it, hidden: hiddenIds.has(it.id) }));
+  let _annotSaveChain = Promise.resolve();
 
-    // Update slide & patient summary ROI badge count in-place
-    const curSlide = state.histo.patientSlides.find((s) => s.slide_id === slideId);
-    if (curSlide) curSlide.annotation_count = state.histo.annotations.length;
-    const hMap = state.projectRnaSummary?.histo?.patient_summary;
-    if (hMap && hMap[state.histo.openBlockId]) {
-      hMap[state.histo.openBlockId].annotation_count = state.histo.patientSlides.reduce(
-        (a, s) => a + Number(s.annotation_count || 0),
-        0
+  async function persistHistoAnnotations(projSlug, slideId, snapshotItems = null) {
+    if (!projSlug || !slideId) return;
+    const targetBlockId = state.histo.openBlockId;
+    const itemsToSave = (snapshotItems || state.histo.annotations).map(({ hidden, ...rest }) => rest);
+
+    const runSave = async () => {
+      const saved = await api(
+        `/api/projects/${encodeURIComponent(projSlug)}/histo/slides/${encodeURIComponent(slideId)}/annotations`,
+        { method: "PUT", body: { items: itemsToSave } }
       );
-      const btn = document.querySelector(`[data-open-he="${CSS.escape(state.histo.openBlockId)}"]`);
-      if (btn) {
-        const hi = hMap[state.histo.openBlockId];
-        const tags = [];
-        if (hi.wsi_count > 0) tags.push("H&E");
-        if (hi.lmd_count > 0) tags.push(`${hi.wsi_count ? "+" : ""}${hi.lmd_count} LMD`);
-        if (hi.annotation_count > 0) tags.push(`${hi.annotation_count} ROI`);
-        btn.innerHTML = `<span>&#128300; ${esc(tags[0] || "Slide")}</span>${
-          tags.length > 1 ? `<span class="pat-he-sub">· ${esc(tags.slice(1).join(" · "))}</span>` : ""
-        }`;
+      if (state.subProject !== projSlug || state.histo.slideId !== slideId) return;
+
+      const hiddenIds = new Set(state.histo.annotations.filter((x) => x.hidden).map((x) => x.id));
+      state.histo.compartments = saved.compartments || state.histo.compartments;
+      state.histo.annotations = (saved.items || []).map((it) => ({ ...it, hidden: hiddenIds.has(it.id) }));
+
+      // Keep top-bar compartment selector synchronized with saved compartments
+      const drawSel = document.querySelector("#hv-draw-comp");
+      if (drawSel && state.histo.compartments.length) {
+        if (!state.histo.compartments.some((c) => c.name === state.histo.activeComp)) {
+          state.histo.activeComp = state.histo.compartments[0].name;
+        }
+        drawSel.innerHTML =
+          state.histo.compartments
+            .map(
+              (c) =>
+                `<option value="${esc(c.name)}" ${c.name === state.histo.activeComp ? "selected" : ""}>${esc(c.name)}</option>`
+            )
+            .join("") + `<option value="__CUSTOM__">+ Custom…</option>`;
       }
-    }
-    redrawHistoSvgAndHud();
-    renderHistoInspector();
+
+      // Update slide & patient summary ROI badge count in-place
+      const curSlide = state.histo.patientSlides.find((s) => s.slide_id === slideId);
+      if (curSlide) curSlide.annotation_count = state.histo.annotations.length;
+      const hMap = state.projectRnaSummary?.histo?.patient_summary;
+      if (hMap && hMap[targetBlockId]) {
+        hMap[targetBlockId].annotation_count = state.histo.patientSlides.reduce(
+          (a, s) => a + Number(s.annotation_count || 0),
+          0
+        );
+        const btn = document.querySelector(`[data-open-he="${CSS.escape(targetBlockId)}"]`);
+        if (btn) {
+          const hi = hMap[targetBlockId];
+          const tags = [];
+          if (hi.wsi_count > 0) tags.push("H&E");
+          if (hi.lmd_count > 0) tags.push(`${hi.wsi_count ? "+" : ""}${hi.lmd_count} LMD`);
+          if (hi.annotation_count > 0) tags.push(`${hi.annotation_count} ROI`);
+          btn.innerHTML = `<span>&#128300; ${esc(tags[0] || "Slide")}</span>${
+            tags.length > 1 ? `<span class="pat-he-sub">· ${esc(tags.slice(1).join(" · "))}</span>` : ""
+          }`;
+        }
+      }
+      const inspBtn = document.querySelector("#hv-btn-insp");
+      if (inspBtn) {
+        const layerCnt = state.histo.annotations.length + (state.histo.slideInfo?.overlays?.length || 0);
+        inspBtn.textContent = layerCnt > 0 ? `Layers (${layerCnt})` : "Layers";
+      }
+      redrawHistoSvgAndHud();
+      renderHistoInspector();
+    };
+
+    const p = _annotSaveChain.then(runSave, runSave);
+    _annotSaveChain = p.catch(() => {});
+    return p;
   }
 
   async function finishHistoDraftPolygon() {
-    const pts = state.histo.draftPts;
-    if (!pts || pts.length < 3 || !state.subProject || !state.histo.slideId) return;
-    const ring = [...pts.map((p) => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10])];
-    ring.push([...ring[0]]);
+    const rawPts = state.histo.draftPts;
+    if (!rawPts || rawPts.length < 3 || !state.subProject || !state.histo.slideId) return;
+    const dedup = [];
+    for (const p of rawPts) {
+      const rp = [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10];
+      const prev = dedup[dedup.length - 1];
+      if (!prev || Math.hypot(rp[0] - prev[0], rp[1] - prev[1]) >= 0.5) {
+        dedup.push(rp);
+      }
+    }
+    if (dedup.length > 1 && Math.hypot(dedup[0][0] - dedup[dedup.length - 1][0], dedup[0][1] - dedup[dedup.length - 1][1]) < 0.5) {
+      dedup.pop();
+    }
+    if (dedup.length < 3 || calcRingAreaPx2(dedup) < 1.0) {
+      toast("Polygon needs at least 3 distinct points");
+      return;
+    }
+    const ring = [...dedup, [...dedup[0]]];
     const compName = state.histo.activeComp || state.histo.compartments[0]?.name || "EPITHELIAL";
     const compObj = state.histo.compartments.find((c) => c.name === compName) || {
       name: compName,
@@ -5046,6 +5187,9 @@
     };
     const sameCompCnt = state.histo.annotations.filter((a) => a.compartment === compName).length + 1;
     const newId = `roi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const prevAnns = state.histo.annotations.map((a) => ({ ...a }));
+    const targetProj = state.subProject;
+    const targetSlide = state.histo.slideId;
     state.histo.annotations.push({
       id: newId,
       name: `${compName} #${sameCompCnt}`,
@@ -5056,20 +5200,41 @@
     });
     state.histo.selectedRoiId = newId;
     toggleHistoDrawMode(false);
-    await persistHistoAnnotations(state.subProject, state.histo.slideId);
-    toast(`Saved ${compName} ROI`);
+    try {
+      await persistHistoAnnotations(targetProj, targetSlide);
+      toast(`Saved ${compName} ROI`);
+    } catch (_) {
+      if (state.subProject === targetProj && state.histo.slideId === targetSlide) {
+        state.histo.annotations = prevAnns;
+        redrawHistoSvgAndHud();
+        renderHistoInspector();
+      }
+    }
+  }
+
+  function _dropExtraOsdOverlayLayers(keepItem = null) {
+    if (!osdViewer || !osdViewer.world) return;
+    const base = _getOsdBaseItem();
+    for (let i = osdViewer.world.getItemCount() - 1; i >= 1; i--) {
+      const it = osdViewer.world.getItemAt(i);
+      if (it && it !== base && it !== keepItem) {
+        try {
+          osdViewer.world.removeItem(it);
+        } catch (_) {}
+      }
+    }
   }
 
   function refreshOsdReferenceOverlayLayer() {
-    if (!osdViewer || !state.histo.slideInfo || !state.subProject) return;
-    if (osdOverlayTiledImage) {
-      try {
-        osdViewer.world.removeItem(osdOverlayTiledImage);
-      } catch (_) {}
+    const token = ++_osdOverlayToken;
+    ++_histoHitSeq;
+    if (!osdViewer || !state.histo.slideInfo || !state.subProject || !_getOsdBaseItem()) return;
+    const activeIds = Array.from(state.histo.activeOverlays).slice(0, 12);
+    if (!activeIds.length) {
       osdOverlayTiledImage = null;
+      _dropExtraOsdOverlayLayers(null);
+      return;
     }
-    const activeIds = Array.from(state.histo.activeOverlays);
-    if (!activeIds.length) return;
     const info = state.histo.slideInfo;
     const styleB64 = urlsafeB64Json({
       o: activeIds,
@@ -5094,22 +5259,44 @@
       width: 1,
       opacity: 1,
       success: (ev) => {
+        if (token !== _osdOverlayToken || !osdViewer) {
+          try {
+            osdViewer?.world?.removeItem(ev.item);
+          } catch (_) {}
+          return;
+        }
         osdOverlayTiledImage = ev.item;
+        const dropOld = () => {
+          if (token === _osdOverlayToken) _dropExtraOsdOverlayLayers(ev.item);
+        };
+        ev.item.addOnceHandler("fully-loaded-change", dropOld);
+        setTimeout(dropOld, 1800);
       },
     });
   }
 
   async function toggleSingleHistoOverlay(overlayId, enable) {
     if (!state.subProject) return;
+    const curProj = state.subProject;
+    const curSlide = state.histo.slideId;
     if (enable) {
+      if (state.histo.activeOverlays.size >= 12 && !state.histo.activeOverlays.has(overlayId)) {
+        toast("Maximum 12 simultaneous overlay layers");
+        renderHistoInspector();
+        return;
+      }
       state.histo.activeOverlays.add(overlayId);
       if (!state.histo.overlayMeta[overlayId]) {
         try {
-          state.histo.overlayMeta[overlayId] = await api(
-            `/api/projects/${encodeURIComponent(state.subProject)}/histo/overlays/${encodeURIComponent(overlayId)}`
+          const meta = await api(
+            `/api/projects/${encodeURIComponent(curProj)}/histo/overlays/${encodeURIComponent(overlayId)}`
           );
+          if (state.subProject !== curProj) return;
+          state.histo.overlayMeta[overlayId] = meta;
         } catch (err) {
-          state.histo.activeOverlays.delete(overlayId);
+          if (state.subProject === curProj && state.histo.slideId === curSlide) {
+            state.histo.activeOverlays.delete(overlayId);
+          }
           toast(err.message || "Failed to load GeoJSON overlay");
         }
       }
@@ -5117,14 +5304,17 @@
       state.histo.activeOverlays.delete(overlayId);
       state.histo.hitFeature = null;
     }
+    if (state.subProject !== curProj || state.histo.slideId !== curSlide) return;
     refreshOsdReferenceOverlayLayer();
     redrawHistoSvgAndHud();
     renderHistoInspector();
   }
 
   async function toggleAllHistoOverlays() {
-    const ovs = state.histo.slideInfo?.overlays || [];
-    if (!ovs.length) return;
+    const ovs = (state.histo.slideInfo?.overlays || []).slice(0, 12);
+    if (!ovs.length || !state.subProject) return;
+    const curProj = state.subProject;
+    const curSlide = state.histo.slideId;
     if (state.histo.activeOverlays.size > 0) {
       state.histo.activeOverlays.clear();
       state.histo.hitFeature = null;
@@ -5132,21 +5322,39 @@
       redrawHistoSvgAndHud();
       renderHistoInspector();
     } else {
-      await toggleSingleHistoOverlay(ovs[0].id, true);
+      for (const ov of ovs) state.histo.activeOverlays.add(ov.id);
+      await Promise.all(
+        ovs.map(async (ov) => {
+          if (state.histo.overlayMeta[ov.id]) return;
+          try {
+            state.histo.overlayMeta[ov.id] = await api(
+              `/api/projects/${encodeURIComponent(curProj)}/histo/overlays/${encodeURIComponent(ov.id)}`
+            );
+          } catch (_) {
+            state.histo.activeOverlays.delete(ov.id);
+          }
+        })
+      );
+      if (state.subProject !== curProj || state.histo.slideId !== curSlide) return;
+      refreshOsdReferenceOverlayLayer();
+      redrawHistoSvgAndHud();
+      renderHistoInspector();
     }
   }
 
   function imagePtToScreen(ix, iy) {
-    if (!osdViewer || !osdViewer.viewport) return null;
-    const pt = osdViewer.viewport.imageToViewerElementCoordinates(new window.OpenSeadragon.Point(ix, iy));
+    const base = _getOsdBaseItem();
+    if (!base) return null;
+    const pt = base.imageToViewerElementCoordinates(new window.OpenSeadragon.Point(ix, iy));
     return [pt.x, pt.y];
   }
 
   function screenEventToImagePt(ev, containerEl) {
-    if (!osdViewer || !osdViewer.viewport) return null;
+    const base = _getOsdBaseItem();
+    if (!base) return null;
     const rect = containerEl.getBoundingClientRect();
     const webPt = new window.OpenSeadragon.Point(ev.clientX - rect.left, ev.clientY - rect.top);
-    const imgPt = osdViewer.viewport.viewerElementToImageCoordinates(webPt);
+    const imgPt = base.viewerElementToImageCoordinates(webPt);
     const info = state.histo.slideInfo;
     if (!info) return [imgPt.x, imgPt.y];
     return [
@@ -5158,10 +5366,14 @@
   function updateHistoScalebar() {
     const sbEl = document.querySelector("#histo-scalebar");
     const info = state.histo.slideInfo;
-    if (!sbEl || !osdViewer || !osdViewer.viewport || !info) return;
+    const base = _getOsdBaseItem();
+    if (!sbEl || !osdViewer || !osdViewer.viewport || !base || !info) {
+      if (sbEl) sbEl.hidden = true;
+      return;
+    }
     let imgZoom = 1;
     try {
-      imgZoom = osdViewer.viewport.viewportToImageZoom(osdViewer.viewport.getZoom(true));
+      imgZoom = base.viewportToImageZoom(osdViewer.viewport.getZoom(true));
     } catch (_) {
       sbEl.hidden = true;
       return;
@@ -5171,21 +5383,38 @@
       return;
     }
     sbEl.hidden = false;
+    const zoomLabel = info.objective
+      ? ` · ${(imgZoom * Number(info.objective)).toFixed(1)}&times;`
+      : ` · ${(imgZoom * 100).toFixed(imgZoom < 0.1 ? 1 : 0)}%`;
     if (info.mpp_x) {
       const umPerPx = info.mpp_x / imgZoom;
-      const targetUm = umPerPx * 100;
-      const steps = [5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000];
-      let bestUm = steps[0];
-      for (const st of steps) {
-        if (st <= targetUm * 1.35) bestUm = st;
-      }
-      const barPx = Math.max(36, Math.min(180, Math.round(bestUm / umPerPx)));
+      const targetUm = umPerPx * 110;
+      const steps = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000, 20000, 50000];
+      const bestUm = steps.find((v) => v >= targetUm * 0.5) || Math.max(1, Math.round(targetUm));
+      const barPx = Math.max(1, Math.round(bestUm / umPerPx));
       const label = bestUm >= 1000 ? `${bestUm / 1000} mm` : `${bestUm} µm`;
-      sbEl.innerHTML = `<div>${esc(label)} · ${(imgZoom * (info.objective ? Number(info.objective) : 40)).toFixed(1)}&times;</div><div class="histo-scalebar-line" style="width:${barPx}px"></div>`;
+      sbEl.innerHTML = `<div>${esc(label)}${zoomLabel}</div><div class="histo-scalebar-line" style="width:${barPx}px"></div>`;
     } else {
-      const pxSpan = Math.max(10, Math.round(100 / imgZoom));
-      sbEl.innerHTML = `<div>${pxSpan.toLocaleString()} px</div><div class="histo-scalebar-line" style="width:100px"></div>`;
+      const pxSpan = Math.max(1, Math.round(100 / imgZoom));
+      sbEl.innerHTML = `<div>${pxSpan.toLocaleString()} px${zoomLabel}</div><div class="histo-scalebar-line" style="width:100px"></div>`;
     }
+  }
+
+  function _ringsToSvgPath(rings) {
+    const segs = [];
+    for (const ring of rings || []) {
+      const scr = (ring || []).map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
+      if (scr.length < 2) continue;
+      segs.push(
+        `M${scr[0][0].toFixed(1)},${scr[0][1].toFixed(1)}` +
+          scr
+            .slice(1)
+            .map((p) => `L${p[0].toFixed(1)},${p[1].toFixed(1)}`)
+            .join("") +
+          (scr.length >= 3 ? "Z" : "")
+      );
+    }
+    return segs.join(" ");
   }
 
   function redrawHistoSvgAndHud() {
@@ -5193,12 +5422,12 @@
     const hudDraft = document.querySelector("#histo-hud-draft");
     const hitCard = document.querySelector("#histo-hit-card");
     updateHistoScalebar();
-    if (!svg || !osdViewer || !osdViewer.viewport) return;
+    if (!svg || !osdViewer || !osdViewer.viewport || !_getOsdBaseItem()) return;
 
     const parts = [];
     const info = state.histo.slideInfo;
 
-    // 1. Saved working ROIs
+    // 1. Saved working ROIs (multi-ring compound paths with evenodd hole subtraction)
     if (state.histo.showAnnotations) {
       for (const roi of state.histo.annotations) {
         if (roi.hidden) continue;
@@ -5207,37 +5436,53 @@
         for (const poly of roi.polys || []) {
           const outer = poly[0] || [];
           if (outer.length < 3) continue;
+          const dPath = _ringsToSvgPath(poly);
+          if (!dPath) continue;
+          parts.push(
+            `<path d="${dPath}" fill-rule="evenodd" fill="${esc(col)}" fill-opacity="${isSel ? "0.28" : "0.14"}" stroke="${esc(col)}" stroke-width="${isSel ? "2.8" : "2"}" />`
+          );
           const scrPts = outer.map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
-          if (scrPts.length < 3) continue;
-          const ptsAttr = scrPts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
-          parts.push(
-            `<polygon points="${ptsAttr}" fill="${esc(col)}" fill-opacity="${isSel ? "0.28" : "0.14"}" stroke="${esc(col)}" stroke-width="${isSel ? "2.8" : "2"}" />`
-          );
-          // Centroid label
-          let cx = 0;
-          let cy = 0;
-          const nPts = scrPts.length > 1 ? scrPts.length - 1 : scrPts.length;
-          for (let i = 0; i < nPts; i++) {
-            cx += scrPts[i][0];
-            cy += scrPts[i][1];
+          if (scrPts.length >= 3) {
+            let cx = 0;
+            let cy = 0;
+            const nPts = scrPts.length > 1 ? scrPts.length - 1 : scrPts.length;
+            for (let i = 0; i < nPts; i++) {
+              cx += scrPts[i][0];
+              cy += scrPts[i][1];
+            }
+            cx /= Math.max(1, nPts);
+            cy /= Math.max(1, nPts);
+            const areaTxt = fmtAreaUm2(roi.area_um2, roi.area_px2);
+            parts.push(
+              `<text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="11.5" font-weight="600" paint-order="stroke" stroke="rgba(0,0,0,0.78)" stroke-width="3">${esc(roi.name)} (${esc(areaTxt)})</text>`
+            );
           }
-          cx /= Math.max(1, nPts);
-          cy /= Math.max(1, nPts);
-          const areaTxt = fmtAreaUm2(roi.area_um2, roi.area_px2);
-          parts.push(
-            `<text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="11.5" font-weight="600" paint-order="stroke" stroke="rgba(0,0,0,0.78)" stroke-width="3">${esc(roi.name)} (${esc(areaTxt)})</text>`
-          );
         }
       }
     }
 
-    // 2. Clicked reference GeoJSON feature highlight
+    // 2. Clicked reference GeoJSON feature highlight (area, line, or point)
     if (state.histo.hitFeature?.rings?.length) {
-      for (const ring of state.histo.hitFeature.rings) {
-        const scr = ring.map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
-        if (scr.length >= 2) {
-          const ptsAttr = scr.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
-          parts.push(`<polygon points="${ptsAttr}" fill="rgba(255,255,255,0.12)" stroke="#ffffff" stroke-width="2.4" stroke-dasharray="5,3" />`);
+      const hk = Number(state.histo.hitFeature.kind || 0);
+      if (hk === 2) {
+        for (const ring of state.histo.hitFeature.rings) {
+          const sp = ring[0] ? imagePtToScreen(ring[0][0], ring[0][1]) : null;
+          if (sp) {
+            parts.push(`<circle cx="${sp[0].toFixed(1)}" cy="${sp[1].toFixed(1)}" r="7" fill="rgba(255,255,255,0.18)" stroke="#ffffff" stroke-width="2.4" />`);
+          }
+        }
+      } else if (hk === 1) {
+        for (const ring of state.histo.hitFeature.rings) {
+          const scr = ring.map(([x, y]) => imagePtToScreen(x, y)).filter(Boolean);
+          if (scr.length >= 2) {
+            const ptsAttr = scr.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+            parts.push(`<polyline points="${ptsAttr}" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-dasharray="5,3" />`);
+          }
+        }
+      } else {
+        const dHit = _ringsToSvgPath(state.histo.hitFeature.rings);
+        if (dHit) {
+          parts.push(`<path d="${dHit}" fill-rule="evenodd" fill="rgba(255,255,255,0.12)" stroke="#ffffff" stroke-width="2.4" stroke-dasharray="5,3" />`);
         }
       }
     }
@@ -5310,7 +5555,8 @@
   }
 
   function flyToRoi(roi) {
-    if (!osdViewer || !osdViewer.viewport || !roi?.polys?.length) return;
+    const base = _getOsdBaseItem();
+    if (!osdViewer || !osdViewer.viewport || !base || !roi?.polys?.length) return;
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -5326,7 +5572,7 @@
     if (!isFinite(minX)) return;
     const padX = Math.max(120, (maxX - minX) * 0.45);
     const padY = Math.max(120, (maxY - minY) * 0.45);
-    const rect = osdViewer.viewport.imageToViewportRectangle(
+    const rect = base.imageToViewportRectangle(
       minX - padX,
       minY - padY,
       maxX - minX + padX * 2,
@@ -5344,7 +5590,7 @@
     const info = state.histo.slideInfo;
     const rois = state.histo.annotations || [];
     const comps = state.histo.compartments || [];
-    const visRois = rois.filter((r) => !r.hidden);
+    const visRois = state.histo.showAnnotations ? rois.filter((r) => !r.hidden) : [];
     const totUm2 = visRois.reduce((a, r) => a + (Number(r.area_um2) || 0), 0);
     const totPx2 = visRois.reduce((a, r) => a + (Number(r.area_px2) || 0), 0);
 
@@ -5445,6 +5691,7 @@
     insp.querySelector("#hv-all-rois-vis")?.addEventListener("change", (e) => {
       state.histo.showAnnotations = e.target.checked;
       redrawHistoSvgAndHud();
+      renderHistoInspector();
     });
 
     insp.querySelectorAll("[data-roi-vis]").forEach((chk) =>
@@ -5478,8 +5725,19 @@
           if (hit) inp.value = hit.name;
           return;
         }
+        const prevName = hit.name;
+        const targetProj = state.subProject;
+        const targetSlide = state.histo.slideId;
         hit.name = val;
-        await persistHistoAnnotations(state.subProject, state.histo.slideId);
+        try {
+          await persistHistoAnnotations(targetProj, targetSlide);
+        } catch (_) {
+          hit.name = prevName;
+          if (state.subProject === targetProj && state.histo.slideId === targetSlide) {
+            redrawHistoSvgAndHud();
+            renderHistoInspector();
+          }
+        }
       };
       inp.addEventListener("focus", () => {
         state.histo.selectedRoiId = inp.dataset.roiRename;
@@ -5507,19 +5765,45 @@
           }
           nextComp = typed;
         }
+        const prevComp = hit.compartment;
+        const prevCol = hit.color;
+        const targetProj = state.subProject;
+        const targetSlide = state.histo.slideId;
         hit.compartment = nextComp;
         const cMatch = state.histo.compartments.find((c) => c.name.toUpperCase() === nextComp.toUpperCase());
         if (cMatch) hit.color = cMatch.color;
-        await persistHistoAnnotations(state.subProject, state.histo.slideId);
+        try {
+          await persistHistoAnnotations(targetProj, targetSlide);
+        } catch (_) {
+          hit.compartment = prevComp;
+          hit.color = prevCol;
+          if (state.subProject === targetProj && state.histo.slideId === targetSlide) {
+            redrawHistoSvgAndHud();
+            renderHistoInspector();
+          }
+        }
       })
     );
 
     insp.querySelectorAll("[data-roi-del]").forEach((btn) =>
       btn.addEventListener("click", async () => {
+        const prevAnns = state.histo.annotations.map((a) => ({ ...a }));
+        const prevSel = state.histo.selectedRoiId;
+        const targetProj = state.subProject;
+        const targetSlide = state.histo.slideId;
         state.histo.annotations = state.histo.annotations.filter((x) => x.id !== btn.dataset.roiDel);
         if (state.histo.selectedRoiId === btn.dataset.roiDel) state.histo.selectedRoiId = "";
-        await persistHistoAnnotations(state.subProject, state.histo.slideId);
-        toast("Annotation removed");
+        try {
+          await persistHistoAnnotations(targetProj, targetSlide);
+          toast("Annotation removed");
+        } catch (_) {
+          if (state.subProject === targetProj && state.histo.slideId === targetSlide) {
+            state.histo.annotations = prevAnns;
+            state.histo.selectedRoiId = prevSel;
+            redrawHistoSvgAndHud();
+            renderHistoInspector();
+          }
+        }
       })
     );
 
@@ -5596,7 +5880,13 @@
         : "";
 
     const targetSlideKey = `${proj.slug}::${info.slide_id}`;
-    const needRebuildDom = !paneEl.querySelector("#histo-osd-stage") || paneEl.dataset.blockId !== bid || paneEl.dataset.slideKey !== targetSlideKey;
+    const layerCnt = (state.histo.annotations?.length || 0) + (info.overlays?.length || 0);
+    const needRebuildDom =
+      !osdViewer ||
+      _activeOsdSlideKey !== targetSlideKey ||
+      !paneEl.querySelector("#histo-osd-stage .openseadragon-container") ||
+      paneEl.dataset.blockId !== bid ||
+      paneEl.dataset.slideKey !== targetSlideKey;
 
     if (needRebuildDom) {
       destroyHistoOsd(false);
@@ -5619,7 +5909,7 @@
             <option value="__CUSTOM__">+ Custom…</option>
           </select>
           <button type="button" class="histo-icon-btn ${state.histo.drawMode ? "active" : ""}" id="hv-btn-draw" title="Trace polygon or Shift+drag freehand ROI (P)">&#9998; Draw ROI</button>
-          <button type="button" class="histo-icon-btn ${state.histo.sideOpen ? "active" : ""}" id="hv-btn-insp" title="Toggle Annotations &amp; Reference GeoJSON panel">Layers</button>
+          <button type="button" class="histo-icon-btn ${state.histo.sideOpen ? "active" : ""}" id="hv-btn-insp" title="Toggle Annotations &amp; Reference GeoJSON panel">${layerCnt > 0 ? `Layers (${layerCnt})` : "Layers"}</button>
           <button type="button" class="histo-icon-btn" id="hv-btn-fs" title="Toggle Full Screen (F)">${state.histo.fullscreen ? "Exit Full" : "&#9974; Full"}</button>
           <button type="button" class="histo-icon-btn" id="hv-btn-close" title="Close viewer (Esc)">&times;</button>
         </div>
@@ -5722,6 +6012,15 @@
           tr.classList.toggle("is-complete", Boolean(pat.dissection_complete));
           tr.classList.toggle("is-priority-queued", hasQ && Boolean(pat.dissection_priority));
         }
+        const cmpCnt = allBlocks.filter((b) => b.dissection_complete).length;
+        const incCnt = allBlocks.length - cmpCnt;
+        const queCnt = allBlocks.filter((b) => Object.values(b.dissection_queue || {}).some((v) => Number(v) > 0)).length;
+        const bInc = tableRoot.querySelector("#flt-blk-inc");
+        const bCmp = tableRoot.querySelector("#flt-blk-cmp");
+        const bQue = tableRoot.querySelector("#flt-blk-que");
+        if (bInc) bInc.textContent = `Incomplete (${incCnt})`;
+        if (bCmp) bCmp.textContent = `Complete (${cmpCnt})`;
+        if (bQue) bQue.textContent = `Queued (${queCnt})`;
       };
 
       const bindDockSteppers = () => {
@@ -5802,7 +6101,7 @@
       const svgEl = paneEl.querySelector("#histo-svg-layer");
       const stageWrap = paneEl.querySelector("#histo-stage-wrap");
       svgEl.addEventListener("mousedown", (e) => {
-        if (!state.histo.drawMode || e.button !== 0) return;
+        if (!state.histo.drawMode || e.button !== 0 || e.detail >= 2) return;
         const pt = screenEventToImagePt(e, stageWrap);
         if (!pt) return;
         if (e.shiftKey) {
@@ -5839,15 +6138,6 @@
         redrawHistoSvgAndHud();
       });
 
-      window.addEventListener("mouseup", () => {
-        if (state.histo.isFreehandDrag) {
-          state.histo.isFreehandDrag = false;
-          if (state.histo.draftPts.length >= 3) {
-            finishHistoDraftPolygon();
-          }
-        }
-      });
-
       svgEl.addEventListener("dblclick", (e) => {
         if (!state.histo.drawMode) return;
         e.preventDefault();
@@ -5858,21 +6148,41 @@
 
       renderHistoInspector();
 
-      // Mount OpenSeadragon 4.1 WebGL Deep-Zoom Viewer
-      const OSD = await ensureOpenSeadragon();
-      if (!paneEl.isConnected || paneEl.dataset.slideKey !== targetSlideKey) return;
+      // Mount OpenSeadragon 4.1.1 Deep-Zoom Viewer (Peek canvas + tile settings)
+      let OSD;
+      try {
+        OSD = await ensureOpenSeadragon();
+      } catch (err) {
+        if (paneEl.isConnected) {
+          paneEl.innerHTML = `<div style="padding:28px;font-size:13px"><strong class="danger-text">Viewer script unavailable</strong><div class="muted" style="margin-top:6px">${esc(err.message || "OpenSeadragon failed to load")}</div></div>`;
+        }
+        return;
+      }
+      if (!paneEl.isConnected || paneEl.dataset.slideKey !== targetSlideKey || state.histo.slideId !== info.slide_id) return;
       const projEnc = encodeURIComponent(proj.slug);
       const slideEnc = encodeURIComponent(info.slide_id);
 
       osdViewer = OSD({
         element: paneEl.querySelector("#histo-osd-stage"),
-        drawer: ["webgl", "canvas"],
         showNavigationControl: false,
-        animationTime: 0.22,
-        blendTime: 0.08,
-        maxZoomPixelRatio: 2.5,
-        visibilityRatio: 0.85,
-        constrainDuringPan: true,
+        showNavigator: true,
+        navigatorPosition: "BOTTOM_RIGHT",
+        navigatorSizeRatio: 0.145,
+        navigatorMaintainSizeRatio: true,
+        navigatorBackground: "#17181a",
+        navigatorBorderColor: "#ffffff52",
+        navigatorDisplayRegionColor: "#0a84ff",
+        animationTime: 0.25,
+        springStiffness: 9,
+        zoomPerScroll: 1.35,
+        blendTime: 0.06,
+        maxZoomPixelRatio: 4,
+        visibilityRatio: 0.2,
+        constrainDuringPan: false,
+        imageLoaderLimit: 8,
+        timeout: 60000,
+        smoothTileEdgesMinZoom: Infinity,
+        subPixelRoundingForTransparency: OSD.SUBPIXEL_ROUNDING_OCCURRENCES?.ALWAYS,
         gestureSettingsMouse: { clickToZoom: false, dblClickToZoom: true },
         tileSources: {
           width: info.width,
@@ -5886,22 +6196,33 @@
         },
       });
       _activeOsdSlideKey = targetSlideKey;
+      osdViewer.setMouseNavEnabled(!state.histo.drawMode);
 
+      osdViewer.addHandler("canvas-key", (e) => {
+        e.preventDefaultAction = true;
+      });
       osdViewer.addHandler("open", () => {
         refreshOsdReferenceOverlayLayer();
         redrawHistoSvgAndHud();
       });
+      osdViewer.addHandler("open-failed", (ev) => {
+        toast(ev?.message || "Failed to open slide tile pyramid");
+      });
+      osdViewer.addHandler("update-viewport", redrawHistoSvgAndHud);
       osdViewer.addHandler("animation", redrawHistoSvgAndHud);
       osdViewer.addHandler("animation-finish", redrawHistoSvgAndHud);
       osdViewer.addHandler("resize", redrawHistoSvgAndHud);
       osdViewer.addHandler("canvas-click", async (ev) => {
         if (state.histo.drawMode || !ev.quick) return;
         if (!state.histo.activeOverlays.size) return;
-        const imgPt = osdViewer.viewport.viewerElementToImageCoordinates(ev.position);
-        const imgZoom = osdViewer.viewport.viewportToImageZoom(osdViewer.viewport.getZoom(true)) || 1;
+        const base = _getOsdBaseItem();
+        if (!base) return;
+        const hitSeq = ++_histoHitSeq;
+        const imgPt = base.viewerElementToImageCoordinates(ev.position);
+        const imgZoom = base.viewportToImageZoom(osdViewer.viewport.getZoom(true)) || 1;
         const tol = Math.max(4, 10 / imgZoom);
         const styleB64 = urlsafeB64Json({
-          o: Array.from(state.histo.activeOverlays),
+          o: Array.from(state.histo.activeOverlays).slice(0, 12),
           h: Array.from(state.histo.hiddenOverlayClasses),
           fo: state.histo.overlayOpacity,
         });
@@ -5909,6 +6230,7 @@
           const hit = await api(
             `/api/projects/${projEnc}/histo/slides/${slideEnc}/overlay-hit?x=${imgPt.x.toFixed(1)}&y=${imgPt.y.toFixed(1)}&tol=${tol.toFixed(1)}&s=${styleB64}`
           );
+          if (hitSeq !== _histoHitSeq || state.subProject !== proj.slug || state.histo.slideId !== info.slide_id) return;
           state.histo.hitFeature = hit && hit.class ? hit : null;
           redrawHistoSvgAndHud();
         } catch (_) {}
@@ -5977,9 +6299,15 @@
         if (state.projectRnaSummary && state.projectRnaSummary.project_slug === proj.slug) {
           state.projectRnaSummary.histo = updated;
         }
+        state.histo.overlayMeta = {};
+        const reopenBid = state.histo.openBlockId;
         closeSheet();
         toast("Reset slide folders to auto-discovered defaults");
-        renderCanvas();
+        if (reopenBid) {
+          openHistoForPatient(proj, reopenBid);
+        } else {
+          renderCanvas();
+        }
       });
       root.querySelector("#f-histo-cfg").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -5999,9 +6327,15 @@
           if (state.projectRnaSummary && state.projectRnaSummary.project_slug === proj.slug) {
             state.projectRnaSummary.histo = updated;
           }
+          state.histo.overlayMeta = {};
+          const reopenBid = state.histo.openBlockId;
           closeSheet();
           toast(`Matched ${updated.patients_with_wsi} H&E patients · ${updated.total_lmd_captures} LMD captures`);
-          renderCanvas();
+          if (reopenBid) {
+            openHistoForPatient(proj, reopenBid);
+          } else {
+            renderCanvas();
+          }
         } catch (err) {
           btn.disabled = false;
           btn.textContent = "Save & Rescan";

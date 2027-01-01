@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, cloud_sync, db, markdown_sop, sync, wsi
 
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.8.1"
 SHELL_VERSION = 3
 SESSION_COOKIE = "focal_session"
 
@@ -942,7 +942,9 @@ def api_get_histo_annotations(slug: str, slide_id: str):
 async def api_save_histo_annotations(slug: str, slide_id: str, request: Request):
     body = await request.json()
     try:
-        return wsi.save_slide_annotations(slug, slide_id, body.get("items") or [])
+        if not isinstance(body, dict) or not isinstance(body.get("items"), list):
+            raise ValueError("Payload must include an 'items' list")
+        return wsi.save_slide_annotations(slug, slide_id, body["items"])
     except Exception as exc:
         raise _handle_err(exc)
 

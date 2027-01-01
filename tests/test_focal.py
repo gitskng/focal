@@ -993,4 +993,16 @@ def test_wsi_histo_tiles_lmd_captures_overlays_and_roi_renaming(isolated_env, tm
     feat0 = disk_geo["features"][0]
     assert feat0["properties"]["name"] == "Intact Ciliated Epithelium — Target A"
     assert feat0["properties"]["classification"]["name"] == "SEROMUCOGLAND"
+
+    # Malformed annotation PUT without explicit items list is rejected (cannot wipe existing annotations)
+    bad_put = client.put(f"/api/projects/Nasal_Polyp/histo/slides/{sid}/annotations", json={})
+    assert bad_put.status_code == 400
+    still_saved = client.get(f"/api/projects/Nasal_Polyp/histo/slides/{sid}/annotations").json()
+    assert len(still_saved["items"]) == 1
+
+    # CSS regression check: .histo-osd-stage must keep explicit 100% width & height when OSD sets position:relative
+    css_txt = client.get("/static/styles.css").text
+    assert ".histo-osd-stage" in css_txt
+    osd_rule = css_txt.split(".histo-osd-stage", 1)[1].split("}", 1)[0]
+    assert "width: 100%" in osd_rule and "height: 100%" in osd_rule
     assert feat0["properties"]["measurements"]["area_um2"] == 1250.0
